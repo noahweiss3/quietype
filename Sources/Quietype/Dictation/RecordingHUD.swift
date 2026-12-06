@@ -26,25 +26,29 @@ final class HUDModel: ObservableObject {
 
 /// A non-activating floating panel, so showing it never steals focus from the app you're typing in.
 @MainActor
-final class RecordingHUD {
+final class RecordingHUD: NSObject, NSWindowDelegate {
     let model = HUDModel()
     private let panel: NSPanel
     private var hideWork: DispatchWorkItem?
+    private var wasMovedByUser = false
 
-    init() {
+    override init() {
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 220, height: 44),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: true
         )
+        super.init()
+        panel.delegate = self
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.ignoresMouseEvents = true
+        panel.isMovable = true
+        panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.contentView = NSHostingView(rootView: HUDView(model: model))
+        panel.contentView = HUDHostingView(rootView: HUDView(model: model))
     }
 
     func show(_ phase: HUDModel.Phase) {
@@ -54,7 +58,11 @@ final class RecordingHUD {
             panel.orderOut(nil)
             return
         }
-        position()
+        let screens = NSScreen.screens
+        if !wasMovedByUser || !screens.contains(where: { $0.frame.intersects(panel.frame) }) {
+            wasMovedByUser = false
+            position(on: screens)
+        }
         panel.orderFrontRegardless()
     }
 
@@ -66,12 +74,26 @@ final class RecordingHUD {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
-    private func position() {
+    func windowWillMove(_ notification: Notification) {
+        wasMovedByUser = true
+    }
+
+    private func position(on screens: [NSScreen]) {
         let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        let screen = screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
         guard let frame = screen?.visibleFrame else { return }
         let size = panel.frame.size
-        panel.setFrameOrigin(NSPoint(x: frame.midX - size.width / 2, y: frame.minY + 48))
+        panel.setFrameOrigin(NSPoint(x: frame.midX - size.width / 2, y: frame.minY + 24))
+    }
+}
+
+private final class HUDHostingView: NSHostingView<HUDView> {
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
     }
 }
 

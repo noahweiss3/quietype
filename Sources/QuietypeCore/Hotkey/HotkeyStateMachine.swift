@@ -4,11 +4,11 @@ import Foundation
 ///
 /// - Hold the key: records while held, transcribes on release.
 /// - Double-tap: hands-free mode, which records until the key is tapped again.
-/// - A single quick tap does nothing (the recording that started on key down is discarded).
+/// - A single quick tap does nothing. Any recording started on key down is discarded.
 /// - Escape cancels.
 ///
-/// Recording starts on the first key down in every case, so nothing is clipped while we
-/// wait to find out whether the press is a hold or the first half of a double-tap.
+/// With hold-to-talk enabled, recording starts on the first key down to capture the whole hold.
+/// With only double-tap enabled, recording starts on the second tap.
 public struct HotkeyStateMachine: Sendable {
     public enum Action: Equatable, Sendable {
         case startRecording
@@ -34,15 +34,28 @@ public struct HotkeyStateMachine: Sendable {
     public var holdThreshold: TimeInterval
     /// Max gap between the first tap's release and the second tap's press.
     public var doubleTapWindow: TimeInterval
+    public let holdToTalkEnabled: Bool
+    public let doubleTapEnabled: Bool
 
     public private(set) var state: State = .idle
 
-    public init(holdThreshold: TimeInterval = 0.3, doubleTapWindow: TimeInterval = 0.35) {
+    public init(
+        holdThreshold: TimeInterval = 0.3, doubleTapWindow: TimeInterval = 0.35, holdToTalkEnabled: Bool = true,
+        doubleTapEnabled: Bool = true
+    ) {
         self.holdThreshold = holdThreshold
         self.doubleTapWindow = doubleTapWindow
+        self.holdToTalkEnabled = holdToTalkEnabled
+        self.doubleTapEnabled = doubleTapEnabled
     }
 
-    public var isRecording: Bool { state != .idle && state != .stoppingTapDown }
+    public var isRecording: Bool {
+        switch state {
+        case .idle, .stoppingTapDown: false
+        case .pressed, .awaitingSecondTap: holdToTalkEnabled
+        case .secondTapDown, .handsFree: true
+        }
+    }
 
     /// When `timeout(at:)` should next be called, if a timer is needed.
     public var deadline: TimeInterval? {
@@ -53,16 +66,17 @@ public struct HotkeyStateMachine: Sendable {
     public mutating func keyDown(at time: TimeInterval) -> [Action] {
         switch state {
         case .idle:
+            guard holdToTalkEnabled || doubleTapEnabled else { return [] }
             state = .pressed(at: time)
-            return [.startRecording]
+            return holdToTalkEnabled ? [.startRecording] : []
         case let .awaitingSecondTap(releasedAt):
             if time - releasedAt <= doubleTapWindow {
                 state = .secondTapDown
-                return [.enterHandsFree]
+                return holdToTalkEnabled ? [.enterHandsFree] : [.startRecording, .enterHandsFree]
             }
             // Too slow to be a double-tap: drop the stray tap and treat this as a fresh press.
             state = .pressed(at: time)
-            return [.cancelRecording, .startRecording]
+            return holdToTalkEnabled ? [.cancelRecording, .startRecording] : []
         case .handsFree:
             state = .stoppingTapDown
             return [.finishRecording]
@@ -76,7 +90,11 @@ public struct HotkeyStateMachine: Sendable {
         case let .pressed(pressedAt):
             if time - pressedAt >= holdThreshold {
                 state = .idle
-                return [.finishRecording]
+                return holdToTalkEnabled ? [.finishRecording] : []
+            }
+            guard doubleTapEnabled else {
+                state = .idle
+                return [.cancelRecording]
             }
             state = .awaitingSecondTap(releasedAt: time)
             return []
@@ -94,13 +112,13 @@ public struct HotkeyStateMachine: Sendable {
     /// Call when `deadline` passes: a lone quick tap is discarded.
     public mutating func timeout(at time: TimeInterval) -> [Action] {
         guard let deadline, time >= deadline else { return [] }
-        state = .idle
-        return [.cancelRecording]
+        return cancel()
     }
 
     public mutating func cancel() -> [Action] {
         guard state != .idle else { return [] }
+        let shouldCancelRecording = holdToTalkEnabled || isRecording
         state = .idle
-        return [.cancelRecording]
+        return shouldCancelRecording ? [.cancelRecording] : []
     }
 }

@@ -47,7 +47,9 @@ final class AppController: ObservableObject {
         self.meeting = meeting
         cleanup = CleanupModelLoader(
             settings: settings, isMeetingActive: { [weak meeting] in meeting?.isActive ?? false })
-        hotkey = HotkeyMonitor(key: settings.dictationKey)
+        hotkey = HotkeyMonitor(
+            key: settings.dictationKey, holdToTalkEnabled: settings.holdToTalkEnabled,
+            doubleTapEnabled: settings.doubleTapEnabled)
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         historyStore = HistoryStore(url: support.appendingPathComponent("Quietype/history.json"))
         do {
@@ -63,6 +65,10 @@ final class AppController: ObservableObject {
         }
 
         settings.$dictationKey.dropFirst().sink { [weak self] key in self?.hotkey.key = key }.store(in: &cancellables)
+        settings.$holdToTalkEnabled.combineLatest(settings.$doubleTapEnabled).dropFirst().sink {
+            [weak self] holdToTalkEnabled, doubleTapEnabled in
+            self?.hotkey.setGestures(holdToTalkEnabled: holdToTalkEnabled, doubleTapEnabled: doubleTapEnabled)
+        }.store(in: &cancellables)
         settings.$speechModel.dropFirst().removeDuplicates().sink { [weak self] _ in
             Task { await self?.loadSpeechModel() }
         }.store(in: &cancellables)

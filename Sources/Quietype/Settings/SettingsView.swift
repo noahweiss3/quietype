@@ -54,8 +54,11 @@ private struct GeneralTab: View {
                 Picker("Dictation key", selection: $settings.dictationKey) {
                     ForEach(DictationKey.allCases) { Text($0.displayName).tag($0) }
                 }
-                Text("Hold to talk. Double-tap for hands-free, then tap again to finish. Esc cancels.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Hold to talk", isOn: $settings.holdToTalkEnabled)
+                    .toggleStyle(.switch)
+                Toggle("Double-tap for hands-free", isOn: $settings.doubleTapEnabled)
+                    .toggleStyle(.switch)
+                Text(settings.dictationHint).font(.caption).foregroundStyle(.secondary)
                 if settings.dictationKey == .fn {
                     Text("Set System Settings › Keyboard › “Press 🌐 key to” to “Do Nothing”.")
                         .font(.caption).foregroundStyle(.orange)

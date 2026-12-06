@@ -16,13 +16,24 @@ final class HotkeyMonitor {
     }
     var onAction: (HotkeyStateMachine.Action) -> Void = { _ in }
 
-    private var machine = HotkeyStateMachine()
+    private var machine: HotkeyStateMachine
     private var monitors: [Any] = []
     private var keyIsDown = false
     private var timer: Timer?
 
-    init(key: DictationKey) {
+    init(key: DictationKey, holdToTalkEnabled: Bool, doubleTapEnabled: Bool) {
         self.key = key
+        machine = HotkeyStateMachine(holdToTalkEnabled: holdToTalkEnabled, doubleTapEnabled: doubleTapEnabled)
+    }
+
+    func setGestures(holdToTalkEnabled: Bool, doubleTapEnabled: Bool) {
+        guard machine.holdToTalkEnabled != holdToTalkEnabled || machine.doubleTapEnabled != doubleTapEnabled else {
+            return
+        }
+        // Keep tracking the physical key so an in-progress press must be released before the next gesture.
+        let actions = machine.cancel()
+        machine = HotkeyStateMachine(holdToTalkEnabled: holdToTalkEnabled, doubleTapEnabled: doubleTapEnabled)
+        dispatch(actions)
     }
 
     func start() {
@@ -49,7 +60,9 @@ final class HotkeyMonitor {
 
     private func handle(_ event: NSEvent) {
         if event.type == .keyDown {
-            if event.keyCode == Self.escapeKeyCode, machine.isRecording { dispatch(machine.cancel()) }
+            if event.keyCode == Self.escapeKeyCode, machine.state != .idle, machine.state != .stoppingTapDown {
+                dispatch(machine.cancel())
+            }
             return
         }
         guard event.keyCode == key.keyCode else { return }

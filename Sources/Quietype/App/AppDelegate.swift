@@ -51,8 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         controller.refreshPermissions()
 
-        let key = settings.dictationKey.displayName
-        menu.addItem(disabled("Hold \(key) to dictate, double-tap for hands-free"))
+        menu.addItem(disabled(settings.dictationHint))
         menu.addItem(disabled("Speech: \(controller.speechState.summary)"))
         let model = controller.cleanup
         let cleanup =

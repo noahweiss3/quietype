@@ -7,6 +7,8 @@ import QuietypeKit
 final class AppSettings: ObservableObject {
     private enum Key {
         static let dictationKey = "dictationKey"
+        static let holdToTalkEnabled = "holdToTalkEnabled"
+        static let doubleTapEnabled = "doubleTapEnabled"
         static let speechModel = "speechModel"
         static let cleanupMode = "cleanupMode"
         static let cleanupModelID = "cleanupModelID"
@@ -23,6 +25,12 @@ final class AppSettings: ObservableObject {
 
     @Published var dictationKey: DictationKey {
         didSet { defaults.set(dictationKey.rawValue, forKey: Key.dictationKey) }
+    }
+    @Published var holdToTalkEnabled: Bool {
+        didSet { defaults.set(holdToTalkEnabled, forKey: Key.holdToTalkEnabled) }
+    }
+    @Published var doubleTapEnabled: Bool {
+        didSet { defaults.set(doubleTapEnabled, forKey: Key.doubleTapEnabled) }
     }
     @Published var speechModel: ParakeetTranscriber.Variant {
         didSet { defaults.set(speechModel.rawValue, forKey: Key.speechModel) }
@@ -46,6 +54,8 @@ final class AppSettings: ObservableObject {
 
     init() {
         dictationKey = DictationKey(rawValue: defaults.string(forKey: Key.dictationKey) ?? "") ?? .rightOption
+        holdToTalkEnabled = defaults.object(forKey: Key.holdToTalkEnabled) as? Bool ?? true
+        doubleTapEnabled = defaults.object(forKey: Key.doubleTapEnabled) as? Bool ?? true
         speechModel = ParakeetTranscriber.Variant(rawValue: defaults.string(forKey: Key.speechModel) ?? "") ?? .ultra
         cleanupMode = CleanupMode(rawValue: defaults.string(forKey: Key.cleanupMode) ?? "") ?? .smart
         cleanupModelID = defaults.string(forKey: Key.cleanupModelID) ?? CleanupModel.qwen3_4B.id
@@ -61,4 +71,18 @@ final class AppSettings: ObservableObject {
 
     var cleanupModel: CleanupModel { CleanupModel.with(id: cleanupModelID) ?? .qwen3_4B }
     var dictionary: PersonalDictionary { PersonalDictionary(parsing: dictionaryText) }
+
+    var dictationHint: String {
+        let key = dictationKey.displayName
+        switch (holdToTalkEnabled, doubleTapEnabled) {
+        case (true, true):
+            return "Hold \(key) and release to finish. Double-tap for hands-free, tap again to finish. Esc cancels."
+        case (true, false):
+            return "Hold \(key) to dictate, release to finish. Esc cancels."
+        case (false, true):
+            return "Double-tap \(key) to dictate hands-free, tap again to finish. Esc cancels."
+        case (false, false):
+            return "The dictation hotkey is off."
+        }
+    }
 }
