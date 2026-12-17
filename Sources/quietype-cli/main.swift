@@ -12,11 +12,12 @@ let usage = """
 
     The other commands read one JSON object per line on stdin and write one per line on stdout.
 
-      prep           {"id", "input", "style"?, "vocabulary"?, "snippets"?}
+      prep           {"id", "input", "style"?, "vocabulary"?, "snippets"?, "remove_fillers"?}
                      -> {"id", "rules_text", "cues", "needs_llm", "messages", "content_marker"}
                      The rules pass, and the cleanup request the app would send to the LLM.
                      content_marker is where the runner splits the rendered chat template into
-                     the prefix it caches and the per-dictation suffix.
+                     the prefix it caches and the per-dictation suffix. remove_fillers defaults to
+                     true, here and in finish.
 
       budget         {"id", "input_tokens"}
                      -> {"id", "max_tokens"}
@@ -24,7 +25,8 @@ let usage = """
                      app evaluates per dictation: the last message's content followed by the chat
                      template's closing and assistant header.
 
-      finish         {"id", "input", "llm_output"?, "style"?, "vocabulary"?, "mode"?, "snippets"?}
+      finish         {"id", "input", "llm_output"?, "style"?, "vocabulary"?, "mode"?, "snippets"?,
+                      "remove_fillers"?}
                      -> {"id", "result"}
                      Output guard, rules-only fallback, dictionary and snippets, as the app runs them.
 
@@ -47,6 +49,12 @@ struct PrepCase: Decodable {
     var style: WritingStyle?
     var vocabulary: [String]?
     var snippets: [SnippetSpec]?
+    var removeFillers: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id, input, style, vocabulary, snippets
+        case removeFillers = "remove_fillers"
+    }
 }
 
 struct PrepOutput: Encodable {
@@ -93,10 +101,12 @@ struct FinishCase: Decodable {
     var vocabulary: [String]?
     var mode: CleanupMode?
     var snippets: [SnippetSpec]?
+    var removeFillers: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id, input, style, vocabulary, mode, snippets
         case llmOutput = "llm_output"
+        case removeFillers = "remove_fillers"
     }
 }
 
@@ -108,7 +118,9 @@ struct FinishOutput: Encodable {
 /// Replays an LLM answer that was produced elsewhere.
 struct RecordedCleaner: TextCleaner {
     var output: String
-    func clean(_ dictation: String, style: WritingStyle, vocabulary: [String]) async throws -> String { output }
+    func clean(
+        _ dictation: String, style: WritingStyle, vocabulary: [String], removeFillers: Bool
+    ) async throws -> String { output }
 }
 
 func snippets(_ specs: [SnippetSpec]?) -> Snippets {
@@ -286,18 +298,21 @@ case "rules":
 
 case "prep":
     for item in readLines(PrepCase.self) {
-        let rules = Rules.apply(item.input)
         let context = DictationContext(
-            dictionary: PersonalDictionary(terms: item.vocabulary ?? []), snippets: snippets(item.snippets))
+            dictionary: PersonalDictionary(terms: item.vocabulary ?? []), snippets: snippets(item.snippets),
+            removeFillers: item.removeFillers ?? true)
+        let rules = Rules.apply(item.input, removeFillers: context.removeFillers)
+        let hints = DictionaryHints.find(in: rules.text, terms: context.dictionary.terms)
         emit(
             PrepOutput(
                 id: item.id,
                 rulesText: rules.text,
                 cues: rules.cues.map(\.rawValue).sorted(),
-                needsLLM: rules.needsLLM,
+                needsLLM: DictationProcessor.shouldClean(rules, mode: context.mode, hints: hints),
                 messages: CleanupPrompt.messages(
                     dictation: rules.text, style: item.style ?? .standard,
-                    vocabulary: DictationProcessor.cleanupVocabulary(for: rules.text, context: context)
+                    vocabulary: DictationProcessor.cleanupVocabulary(for: rules.text, context: context),
+                    removeFillers: context.removeFillers, hints: hints
                 )
             ))
     }
@@ -317,7 +332,8 @@ case "finish":
                 mode: item.mode ?? (item.llmOutput == nil ? .rulesOnly : .always),
                 dictionary: PersonalDictionary(terms: item.vocabulary ?? []),
                 snippets: snippets(item.snippets),
-                appendTrailingSpace: false
+                appendTrailingSpace: false,
+                removeFillers: item.removeFillers ?? true
             )
             emit(FinishOutput(id: item.id, result: await processor.process(item.input, context: context)))
         }

@@ -45,7 +45,7 @@ public struct PersonalDictionary: Equatable, Sendable {
         self.init(terms: terms.filter { seen.insert($0.lowercased()).inserted }, replacements: replacements)
     }
 
-    public func apply(to text: String) -> String {
+    public func apply(to text: String, isKnownWord: (String) -> Bool = { _ in true }) -> String {
         var result = text
         // Longest first so "new york times" wins over "new york".
         let rules = replacements.map { ($0.from, $0.to) } + terms.map { ($0, $0) }
@@ -57,6 +57,39 @@ public struct PersonalDictionary: Equatable, Sendable {
                 withTemplate: NSRegularExpression.escapedTemplate(for: to)
             )
         }
-        return result
+        var termsByKey: [String: String] = [:]
+        for term in terms {
+            let key = PhoneticKey.key(term)
+            if key.count >= 4, termsByKey[key] == nil {
+                termsByKey[key] = term
+            }
+        }
+        guard !termsByKey.isEmpty else { return result }
+
+        let exactSpellings = Set(rules.map { $0.1.lowercased() })
+        var corrected = ""
+        var previousEnd = result.startIndex
+        for token in DictionaryTokens.words(in: result) {
+            guard let term = termsByKey[PhoneticKey.key(String(token))],
+                !exactSpellings.contains(token.lowercased()), !isKnownWord(String(token))
+            else { continue }
+            corrected += result[previousEnd..<token.startIndex]
+            corrected += term
+            previousEnd = token.endIndex
+        }
+        corrected += result[previousEnd...]
+        return corrected
+    }
+}
+
+enum DictionaryTokens {
+    static func words(in text: String) -> [Substring] {
+        text.split { !($0.isLetter || $0.isNumber || $0 == "'" || $0 == "’") }.compactMap { token in
+            let isAlphanumeric: (Character) -> Bool = { $0.isLetter || $0.isNumber }
+            guard let start = token.firstIndex(where: isAlphanumeric),
+                let last = token.lastIndex(where: isAlphanumeric)
+            else { return nil }
+            return token[start...last]
+        }
     }
 }

@@ -10,6 +10,7 @@ public enum LlamaError: Error, LocalizedError, CustomStringConvertible {
     case tokenizeFailed
     case templateFailed
     case decodeFailed(Int32)
+    case missingLogits(Int32)
     case cacheTrimFailed
     case promptTooLong(Int)
     case outputTruncated(Int)
@@ -24,6 +25,7 @@ public enum LlamaError: Error, LocalizedError, CustomStringConvertible {
         case .tokenizeFailed: return "the model couldn't read the text"
         case .templateFailed: return "couldn't build the prompt with the model's chat template"
         case let .decodeFailed(code): return "the model stopped with an error (llama_decode returned \(code))"
+        case let .missingLogits(index): return "the model produced no logits at batch index \(index)"
         case .cacheTrimFailed: return "couldn't reset the model's context"
         case let .promptTooLong(tokens): return "the text is too long for the model's context (\(tokens) tokens)"
         case let .outputTruncated(tokens): return "the model's answer hit the \(tokens)-token limit before it finished"
@@ -46,12 +48,18 @@ final class LlamaSession {
     let vocab: OpaquePointer
     let contextLength: Int
     private var batch: llama_batch
-    private let batchCapacity: Int32 = 512
+    /// Logical batch size (llama.cpp splits into `ubatchCapacity` chunks internally).
+    private let batchCapacity: Int32 = 1024
+    private let ubatchCapacity: Int32 = 512
+    /// Maximum number of simultaneous logit rows requested in one verification batch.
+    /// Pre-sized so `output_reserve` never reallocates mid-decode (33 × 608 KB ≈ 20 MB, matching
+    /// M2 Metal's 32-row GEMM tile while keeping dirty RAM lean on 16 GB Macs).
+    static let maxLogitBatch: Int = 33
     private let vocabSize: Int
     /// Set when this session borrows another session's weights; keeps them alive.
     private let modelOwner: LlamaSession?
 
-    convenience init(modelPath: String, contextLength: Int = 4096, gpuLayers: Int32 = 999) throws {
+    convenience init(modelPath: String, contextLength: Int = 3072, gpuLayers: Int32 = 999) throws {
         _ = backendInit
 
         var modelParams = llama_model_default_params()
@@ -72,8 +80,18 @@ final class LlamaSession {
         var contextParams = llama_context_default_params()
         contextParams.n_ctx = UInt32(contextLength)
         contextParams.n_batch = UInt32(batchCapacity)
-        contextParams.n_ubatch = UInt32(batchCapacity)
-        let threads = Int32(max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 2)))
+        contextParams.n_ubatch = UInt32(ubatchCapacity)
+        contextParams.n_outputs_max = UInt32(Self.maxLogitBatch)
+        contextParams.n_outputs_max_per_seq = UInt32(Self.maxLogitBatch)
+        // Explicit Flash Attention speeds up prefill and batched verification on Metal. Keep F16
+        // KV cache by default: on Apple M2 Metal, Q8_0 KV dequantization slows batched attention
+        // (`fa_q8_0`) by ~2-3x. Allow opting into Q8_0 via env for experiments.
+        contextParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+        if ProcessInfo.processInfo.environment["QUIETYPE_KV_Q8"] != nil {
+            contextParams.type_k = GGML_TYPE_Q8_0
+            contextParams.type_v = GGML_TYPE_Q8_0
+        }
+        let threads = Self.performanceCoreCount()
         contextParams.n_threads = threads
         contextParams.n_threads_batch = threads
         contextParams.no_perf = true
@@ -89,6 +107,16 @@ final class LlamaSession {
         vocab = llama_model_get_vocab(model)
         vocabSize = Int(llama_vocab_n_tokens(vocab))
         batch = llama_batch_init(batchCapacity, 0, 1)
+    }
+
+    /// Uses Apple Silicon performance cores so CPU ops don't spill onto slow efficiency cores.
+    private static func performanceCoreCount() -> Int32 {
+        var perfCores: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &perfCores, &size, nil, 0) == 0, perfCores > 0 {
+            return min(8, max(2, perfCores))
+        }
+        return Int32(max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 2)))
     }
 
     deinit {
@@ -155,8 +183,16 @@ final class LlamaSession {
     // MARK: Evaluation
 
     /// Evaluates `tokens` starting at `position` in sequence 0. Logits are kept for every token
-    /// when `allLogits` is set (verification), otherwise only for the last one.
+    /// when `allLogits` is set (verification, capped at `maxLogitBatch` so one `llama_decode`
+    /// keeps all output logits alive), otherwise only for the last token.
     func decode(_ tokens: [llama_token], at position: Int, allLogits: Bool) throws {
+        guard !tokens.isEmpty else { return }
+        if allLogits {
+            precondition(
+                tokens.count <= Self.maxLogitBatch,
+                "allLogits batch \(tokens.count) exceeds maxLogitBatch \(Self.maxLogitBatch)"
+            )
+        }
         var offset = 0
         while offset < tokens.count {
             let count = min(Int(batchCapacity), tokens.count - offset)
@@ -175,8 +211,11 @@ final class LlamaSession {
     }
 
     /// Most likely next token after the `index`-th output of the last decode (-1 = last).
-    func argmax(at index: Int32) -> llama_token {
-        guard let logits = llama_get_logits_ith(context, index) else { return llama_vocab_eos(vocab) }
+    /// Throws if logits are missing rather than silently returning EOS.
+    func argmax(at index: Int32) throws -> llama_token {
+        guard let logits = llama_get_logits_ith(context, index) else {
+            throw LlamaError.missingLogits(index)
+        }
         var maxValue: Float = 0
         var maxIndex: vDSP_Length = 0
         vDSP_maxvi(logits, 1, &maxValue, &maxIndex, vDSP_Length(vocabSize))
@@ -197,7 +236,15 @@ final class LlamaSession {
 extension LlamaSession {
     /// Generates after a prompt already in the cache, whose last token predicted `first`.
     func generate(
-        first: llama_token, position: Int, source: [llama_token], maxTokens: Int, speculative: Bool
+        first: llama_token,
+        position: Int,
+        source: [llama_token],
+        verifiedPrefix: [llama_token] = [],
+        prefixChunkSize: Int = 32,
+        maxTokens: Int,
+        speculative: Bool,
+        drafter: PromptLookupDrafter = PromptLookupDrafter(),
+        isCancelled: () -> Bool = { false }
     ) throws -> (tokens: [llama_token], stats: DecodeStats) {
         var greedy = LlamaGreedyModel(session: self)
         return try SpeculativeDecoder.generate(
@@ -205,8 +252,12 @@ extension LlamaSession {
             next: first,
             position: position,
             source: source,
+            verifiedPrefix: verifiedPrefix,
+            prefixChunkSize: min(prefixChunkSize, Self.maxLogitBatch - 1),
             maxTokens: maxTokens,
-            speculative: speculative
+            speculative: speculative,
+            drafter: drafter,
+            isCancelled: isCancelled
         )
     }
 }
@@ -217,7 +268,7 @@ struct LlamaGreedyModel: GreedyLanguageModel {
 
     mutating func evaluate(_ tokens: [llama_token], at position: Int) throws -> [llama_token] {
         try session.decode(tokens, at: position, allLogits: true)
-        return (0..<tokens.count).map { session.argmax(at: Int32($0)) }
+        return try (0..<tokens.count).map { try session.argmax(at: Int32($0)) }
     }
 
     mutating func truncate(from position: Int) throws {

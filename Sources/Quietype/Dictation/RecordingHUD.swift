@@ -15,6 +15,7 @@ final class HUDModel: ObservableObject {
 
     @Published var phase: Phase = .hidden
     @Published var levels: [Float] = Array(repeating: 0, count: 14)
+    @Published var recordingStarted: Date?
 
     func push(level: Float) {
         // Speech RMS sits around 0.01–0.2; map it to 0–1 on a log-ish curve.
@@ -28,18 +29,30 @@ final class HUDModel: ObservableObject {
 @MainActor
 final class RecordingHUD: NSObject, NSWindowDelegate {
     let model = HUDModel()
-    private let panel: NSPanel
+    private var panel: NSPanel
     private var hideWork: DispatchWorkItem?
     private var wasMovedByUser = false
 
+    private static let spaceBehavior: NSWindow.CollectionBehavior = [
+        .canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle,
+    ]
+
     override init() {
-        panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 220, height: 44),
+        panel = Self.makePanel()
+        super.init()
+        configure(panel)
+    }
+
+    private static func makePanel() -> NSPanel {
+        NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 280, height: 44),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: true
         )
-        super.init()
+    }
+
+    private func configure(_ panel: NSPanel) {
         panel.delegate = self
         panel.level = .statusBar
         panel.isOpaque = false
@@ -47,7 +60,7 @@ final class RecordingHUD: NSObject, NSWindowDelegate {
         panel.hasShadow = true
         panel.isMovable = true
         panel.isMovableByWindowBackground = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.collectionBehavior = Self.spaceBehavior
         panel.contentView = HUDHostingView(rootView: HUDView(model: model))
     }
 
@@ -63,7 +76,20 @@ final class RecordingHUD: NSObject, NSWindowDelegate {
             wasMovedByUser = false
             position(on: screens)
         }
+        // A long-running panel can stop joining full-screen Spaces created after it first appeared
+        // (seen with a full-screen Orca). Re-assert the behavior, and rebuild the panel if macOS still
+        // leaves it off the active Space.
+        panel.collectionBehavior = Self.spaceBehavior
         panel.orderFrontRegardless()
+        if !panel.isOnActiveSpace {
+            let frame = panel.frame
+            panel.orderOut(nil)
+            panel.delegate = nil
+            panel = Self.makePanel()
+            configure(panel)
+            panel.setFrame(frame, display: false)
+            panel.orderFrontRegardless()
+        }
     }
 
     /// Shows a short message, then hides.
@@ -118,6 +144,14 @@ private struct HUDView: View {
                 if handsFree {
                     Image(systemName: "lock.fill").font(.system(size: 10)).foregroundStyle(.white.opacity(0.8))
                 }
+                if let started = model.recordingStarted {
+                    TimelineView(.periodic(from: started, by: 1)) { context in
+                        Text(Self.formatElapsed(max(0, context.date.timeIntervalSince(started))))
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                }
             case .processing, .cleaningUp:
                 ProgressView().controlSize(.small).tint(.white)
                 Text(model.phase == .cleaningUp ? "Cleaning up" : "Transcribing")
@@ -131,5 +165,10 @@ private struct HUDView: View {
         .background(Capsule().fill(Color.black.opacity(0.82)))
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.12)))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private static func formatElapsed(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds)
+        return String(format: "%d:%02d", total / 60, total % 60)
     }
 }

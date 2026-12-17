@@ -38,5 +38,31 @@ final class LlamaCleanerTests: XCTestCase {
         let second = try await cleaner.clean(
             "I'll be there at noon. Scratch that. I'll be there at one.", style: .standard, vocabulary: [])
         XCTAssertEqual(first, second)
+        XCTAssertGreaterThan(cleaner.lastStats.reusedPromptTokens, 0)
+    }
+
+    func testPromptKVPrefixReuseAndVerifiedPrefixMatchColdRun() async throws {
+        let cleaner = try await loadCleaner()
+        let prefix =
+            "Hey Sarah, thanks for sending over the Q4 numbers earlier today. I looked through the retention slide and the acquisition funnel, and I think we should highlight enterprise expansion first, no wait, put net dollar retention at the top instead."
+        let tail = "Once those tweaks are in, I'm happy to share the deck with the board ahead of Thursday's call."
+        let full = "\(prefix) \(tail)"
+
+        let cold = try await cleaner.clean(full, style: .standard, vocabulary: [])
+
+        let sessionID = UUID()
+        let warm = try await cleaner.warmClean(
+            prefix, style: .standard, vocabulary: [], sessionID: sessionID, verbatimTail: nil
+        )
+        XCTAssertTrue(warm.completed)
+
+        let streamed = try await cleaner.cleanFinal(
+            full, style: .standard, vocabulary: [], sessionID: sessionID, verbatimPrefix: nil, verbatimTail: tail
+        )
+        XCTAssertEqual(streamed, cold)
+        XCTAssertGreaterThan(cleaner.lastStats.reusedPromptTokens, 0)
+        if cleaner.prefixVerifyPaysOff {
+            XCTAssertGreaterThan(cleaner.lastStats.decode.verifiedPrefixTokens, 0)
+        }
     }
 }

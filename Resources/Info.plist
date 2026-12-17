@@ -28,6 +28,8 @@
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Quietype records your voice while you hold the dictation key, or during meeting notes, and transcribes it on this Mac.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Quietype records your camera only while you dictate or record a lip-reading sample, and only when lip-reading sample collection is turned on. Clips stay on this Mac.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

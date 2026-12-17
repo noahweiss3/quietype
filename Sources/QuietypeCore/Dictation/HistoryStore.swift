@@ -55,7 +55,7 @@ public struct HistoryStore: Sendable {
     public let url: URL
     public var limit: Int
 
-    public init(url: URL, limit: Int = 100) {
+    public init(url: URL, limit: Int = 1000) {
         self.url = url
         self.limit = limit
     }

@@ -33,6 +33,10 @@ enum Permissions {
         open("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
     }
 
+    static func openCameraSettings() {
+        open("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
+    }
+
     private static func open(_ url: String) {
         if let url = URL(string: url) { NSWorkspace.shared.open(url) }
     }

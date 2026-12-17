@@ -3,7 +3,7 @@ import Foundation
 public enum CleanupMode: String, Codable, Sendable, CaseIterable {
     /// Rules only: fillers, stutters, "start over", basic "scratch that". No LLM.
     case rulesOnly
-    /// Rules, plus the LLM when the transcript has corrections, lists or formatting commands.
+    /// Rules, plus the LLM when the transcript has cleanup cues or possible dictionary mishearings.
     case smart
     /// Rules, then the LLM on every dictation.
     case always
@@ -11,7 +11,27 @@ public enum CleanupMode: String, Codable, Sendable, CaseIterable {
 
 /// Rewrites a dictation with an LLM. Implemented on macOS by the llama.cpp runner.
 public protocol TextCleaner: Sendable {
-    func clean(_ dictation: String, style: WritingStyle, vocabulary: [String]) async throws -> String
+    /// `removeFillers` off asks the model to keep "um", "you know" and the like as spoken.
+    func clean(
+        _ dictation: String, style: WritingStyle, vocabulary: [String], removeFillers: Bool
+    ) async throws -> String
+    func clean(
+        _ dictation: String, style: WritingStyle, vocabulary: [String], removeFillers: Bool,
+        hints: [DictionaryHint]
+    ) async throws -> String
+}
+
+extension TextCleaner {
+    public func clean(
+        _ dictation: String, style: WritingStyle, vocabulary: [String], removeFillers: Bool,
+        hints: [DictionaryHint]
+    ) async throws -> String {
+        try await clean(dictation, style: style, vocabulary: vocabulary, removeFillers: removeFillers)
+    }
+
+    public func clean(_ dictation: String, style: WritingStyle, vocabulary: [String]) async throws -> String {
+        try await clean(dictation, style: style, vocabulary: vocabulary, removeFillers: true)
+    }
 }
 
 public struct DictationContext: Sendable {
@@ -20,17 +40,27 @@ public struct DictationContext: Sendable {
     public var dictionary: PersonalDictionary
     public var snippets: Snippets
     public var appendTrailingSpace: Bool
+    /// Off keeps filler words as spoken, in both the rules pass and the LLM's instructions.
+    public var removeFillers: Bool
+    /// Whether a word is a real word, so the dictionary only fixes sound-alikes that aren't
+    /// ("Versel" → "Vercel", never "for sale"). The default treats every word as real, which turns
+    /// that fuzzy matching off.
+    public var isKnownWord: @Sendable (String) -> Bool
 
     public init(
         style: WritingStyle = .standard, mode: CleanupMode = .smart,
         dictionary: PersonalDictionary = PersonalDictionary(),
-        snippets: Snippets = Snippets(), appendTrailingSpace: Bool = true
+        snippets: Snippets = Snippets(), appendTrailingSpace: Bool = true,
+        removeFillers: Bool = true,
+        isKnownWord: @escaping @Sendable (String) -> Bool = { _ in true }
     ) {
         self.style = style
         self.mode = mode
         self.dictionary = dictionary
         self.snippets = snippets
         self.appendTrailingSpace = appendTrailingSpace
+        self.removeFillers = removeFillers
+        self.isKnownWord = isKnownWord
     }
 }
 
@@ -62,37 +92,63 @@ public struct DictationProcessor: Sendable {
 
     public func process(_ raw: String, context: DictationContext) async -> ProcessedDictation {
         let started = Date()
-        let rules = Rules.apply(raw)
+        let rules = Rules.apply(raw, removeFillers: context.removeFillers)
         let rulesSeconds = Date().timeIntervalSince(started)
 
-        var text = rules.text
+        var cleanedText: String?
         var path = ProcessedDictation.Path.rules
         var note: String?
         var llmSeconds: Double?
 
-        let wantsLLM = context.mode == .always || (context.mode == .smart && rules.needsLLM)
-        if wantsLLM, let cleaner, !rules.text.isEmpty {
-            let llmStarted = Date()
-            do {
-                let vocabulary = Self.cleanupVocabulary(for: rules.text, context: context)
-                let output = try await cleaner.clean(rules.text, style: context.style, vocabulary: vocabulary)
-                switch OutputGuard.check(input: rules.text, output: output, cues: rules.cues) {
-                case let .accepted(cleaned):
-                    text = cleaned
-                    path = .llm
-                case let .rejected(reason):
+        if let cleaner, context.mode != .rulesOnly, !rules.text.isEmpty {
+            let hints = DictionaryHints.find(in: rules.text, terms: context.dictionary.terms)
+            if Self.shouldClean(rules, mode: context.mode, hints: hints) {
+                let llmStarted = Date()
+                do {
+                    let vocabulary = Self.cleanupVocabulary(for: rules.text, context: context)
+                    let output = try await cleaner.clean(
+                        rules.text, style: context.style, vocabulary: vocabulary, removeFillers: context.removeFillers,
+                        hints: hints
+                    )
+                    switch OutputGuard.check(input: rules.text, output: output, cues: rules.cues) {
+                    case let .accepted(cleaned):
+                        cleanedText = cleaned
+                        path = .llm
+                    case let .rejected(reason):
+                        path = .llmRejected
+                        note = "\(reason): \(output.prefix(200))"
+                    }
+                } catch {
                     path = .llmRejected
-                    note = "\(reason): \(output.prefix(200))"
+                    note = "cleanup failed: \(error)"
                 }
-            } catch {
-                path = .llmRejected
-                note = "cleanup failed: \(error)"
+                llmSeconds = Date().timeIntervalSince(llmStarted)
             }
-            llmSeconds = Date().timeIntervalSince(llmStarted)
         }
 
+        return Self.postProcess(
+            raw: raw, rulesText: rules.text, rulesSeconds: rulesSeconds, cleanedText: cleanedText,
+            path: path, note: note, llmSeconds: llmSeconds, context: context
+        )
+    }
+
+    public static func shouldClean(_ rules: RulesResult, mode: CleanupMode, hints: [DictionaryHint]) -> Bool {
+        mode == .always || (mode == .smart && (rules.needsLLM || !hints.isEmpty))
+    }
+
+    static func postProcess(
+        raw: String,
+        rulesText: String,
+        rulesSeconds: Double,
+        cleanedText: String?,
+        path: ProcessedDictation.Path,
+        note: String?,
+        llmSeconds: Double?,
+        context: DictationContext
+    ) -> ProcessedDictation {
+        var text = path == .llm ? (cleanedText ?? rulesText) : rulesText
         if path != .llm { text = Rules.applyFallbackCorrections(text) }
-        text = context.dictionary.apply(to: text)
+        text = context.dictionary.apply(to: text, isKnownWord: context.isKnownWord)
         text = Self.finalize(text, style: context.style)
         // Last, so neither the LLM nor the dictionary touches the stored text, and the code-style
         // period is decided on what was said rather than on the dots inside a URL.

@@ -5,19 +5,25 @@ import XCTest
 final class DictationProcessorTests: XCTestCase {
     private struct FakeCleaner: TextCleaner {
         var reply: String
-        func clean(_ dictation: String, style: WritingStyle, vocabulary: [String]) async throws -> String { reply }
+        func clean(
+            _ dictation: String, style: WritingStyle, vocabulary: [String], removeFillers: Bool
+        ) async throws -> String { reply }
     }
 
     private struct CutOff: Error {}
 
     private struct ThrowingCleaner: TextCleaner {
-        func clean(_ dictation: String, style: WritingStyle, vocabulary: [String]) async throws -> String {
+        func clean(
+            _ dictation: String, style: WritingStyle, vocabulary: [String], removeFillers: Bool
+        ) async throws -> String {
             throw CutOff()
         }
     }
 
     private struct RejectedCleaner: TextCleaner {
-        func clean(_ dictation: String, style: WritingStyle, vocabulary: [String]) async throws -> String {
+        func clean(
+            _ dictation: String, style: WritingStyle, vocabulary: [String], removeFillers: Bool
+        ) async throws -> String {
             "Sure! Here's a poem about the sea and the sky and everything in between."
         }
     }
@@ -96,7 +102,9 @@ final class DictationProcessorTests: XCTestCase {
     func testTriggersSaidInTheDictationAreKeptVerbatimByTheLLM() async {
         final class RecordingCleaner: TextCleaner, @unchecked Sendable {
             var vocabulary: [String] = []
-            func clean(_ dictation: String, style: WritingStyle, vocabulary: [String]) async throws -> String {
+            func clean(
+                _ dictation: String, style: WritingStyle, vocabulary: [String], removeFillers: Bool
+            ) async throws -> String {
                 self.vocabulary = vocabulary
                 return dictation
             }
@@ -110,6 +118,51 @@ final class DictationProcessorTests: XCTestCase {
         _ = await DictationProcessor(cleaner: cleaner).process(
             "Here are my links: first my GitHub, second Kubernetes.", context: context)
         XCTAssertEqual(cleaner.vocabulary, ["Kubernetes", "my GitHub"])
+    }
+
+    /// Answers with the dictation it was given and records the filler setting of each call.
+    private final class FillerRecordingCleaner: TextCleaner, @unchecked Sendable {
+        var calls: [(dictation: String, removeFillers: Bool)] = []
+        func clean(
+            _ dictation: String, style: WritingStyle, vocabulary: [String], removeFillers: Bool
+        ) async throws -> String {
+            calls.append((dictation, removeFillers))
+            return dictation
+        }
+    }
+
+    func testFillersAreRemovedByDefault() async {
+        XCTAssertTrue(DictationContext().removeFillers)
+        let cleaner = FillerRecordingCleaner()
+        _ = await DictationProcessor(cleaner: cleaner).process(
+            "Um, I like it, you know.", context: DictationContext(mode: .smart))
+        XCTAssertEqual(cleaner.calls.map(\.dictation), ["I like it, you know."])
+        XCTAssertEqual(cleaner.calls.map(\.removeFillers), [true])
+    }
+
+    func testKeepingFillersSkipsTheLLMWhenFillersAreTheOnlyCue() async {
+        let cleaner = FillerRecordingCleaner()
+        let result = await DictationProcessor(cleaner: cleaner).process(
+            "Um, I like it, you know.", context: DictationContext(mode: .smart, removeFillers: false))
+        XCTAssertEqual(result.text, "Um, I like it, you know. ")
+        XCTAssertEqual(result.path, .rules)
+        XCTAssertTrue(cleaner.calls.isEmpty)
+    }
+
+    func testKeepingFillersIsPassedToTheLLMWhenItRuns() async {
+        let cleaner = FillerRecordingCleaner()
+        let processor = DictationProcessor(cleaner: cleaner)
+        _ = await processor.process(
+            "Um, let's meet at 3, no wait, 4.", context: DictationContext(mode: .smart, removeFillers: false))
+        _ = await processor.process("Um, hello.", context: DictationContext(mode: .always, removeFillers: false))
+        XCTAssertEqual(cleaner.calls.map(\.dictation), ["Um, let's meet at 3, no wait, 4.", "Um, hello."])
+        XCTAssertEqual(cleaner.calls.map(\.removeFillers), [false, false])
+    }
+
+    func testTheShorterCleanSignatureRemovesFillers() async throws {
+        let cleaner = FillerRecordingCleaner()
+        _ = try await cleaner.clean("Hello.", style: .standard, vocabulary: [])
+        XCTAssertEqual(cleaner.calls.map(\.removeFillers), [true])
     }
 
     func testCodeStylePeriodIsDecidedBeforeExpansion() async {

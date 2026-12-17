@@ -15,6 +15,16 @@ public protocol SpeechTranscriber: Sendable {
 /// Audio already handed to the transcriber is dropped from the buffer; a stretch waiting in the
 /// queue keeps its audio until it has been transcribed.
 public actor LiveTranscription {
+    public struct Segment: Equatable, Sendable {
+        public var index: Int
+        public var text: String
+
+        public init(index: Int, text: String) {
+            self.index = index
+            self.text = text
+        }
+    }
+
     public struct Result: Sendable {
         public var text: String
         public var audioSeconds: Double
@@ -25,6 +35,7 @@ public actor LiveTranscription {
 
     private let transcriber: SpeechTranscriber
     private var segmenter: SpeechSegmenter
+    private let onSegment: (@Sendable (Segment) -> Void)?
     /// Samples from `bufferStart` on; everything before has been handed to the transcriber.
     private var buffer: [Float] = []
     private var bufferStart = 0
@@ -36,9 +47,14 @@ public actor LiveTranscription {
     private var failure: Error?
     private var cancelled = false
 
-    public init(transcriber: SpeechTranscriber, segmenter: SpeechSegmenter = SpeechSegmenter()) {
+    public init(
+        transcriber: SpeechTranscriber,
+        segmenter: SpeechSegmenter = SpeechSegmenter(),
+        onSegment: (@Sendable (Segment) -> Void)? = nil
+    ) {
         self.transcriber = transcriber
         self.segmenter = segmenter
+        self.onSegment = onSegment
     }
 
     private var received: Int { bufferStart + buffer.count }
@@ -49,19 +65,19 @@ public actor LiveTranscription {
     public func append(_ chunk: [Float]) {
         guard !cancelled else { return }
         buffer += chunk
-        for range in segmenter.append(chunk) { enqueue(range) }
+        for range in segmenter.append(chunk) { enqueue(range, isFinal: false) }
     }
 
     /// Throws `CancellationError` after `cancel()`.
     public func finish() async throws -> Result {
         let started = Date()
         if !cancelled, segmenter.openSegmentStart < received {
-            enqueue(segmenter.openSegmentStart..<received)
+            enqueue(segmenter.openSegmentStart..<received, isFinal: true)
         }
         try await tail?.value
         if cancelled { throw CancellationError() }
         if let failure { throw failure }
-        let text = (0..<segmentCount).compactMap { texts[$0] }.filter { !$0.isEmpty }.joined(separator: " ")
+        let text = Self.joinSegments((0..<segmentCount).compactMap { texts[$0] })
         return Result(
             text: text,
             audioSeconds: Double(received) / Double(segmenter.sampleRate),
@@ -81,18 +97,18 @@ public actor LiveTranscription {
     }
 
     /// Segments run one at a time, in order, so the model is never asked for two at once.
-    private func enqueue(_ range: Range<Int>) {
+    private func enqueue(_ range: Range<Int>, isFinal: Bool = false) {
         let index = segmentCount
         segmentCount += 1
         let audio = take(range)
         let previous = tail
         let task = Task {
-            try await previous?.value
             defer { self.pending[index] = nil }
+            try await previous?.value
             guard !self.cancelled, SpeechSegmenter.containsSpeech(audio) else { return }
             do {
                 let text = try await self.transcriber.transcribe(audio)
-                self.store(text, at: index)
+                self.store(text, at: index, isFinal: isFinal)
             } catch {
                 if !self.cancelled { self.fail(error) }
             }
@@ -113,6 +129,74 @@ public actor LiveTranscription {
         return audio
     }
 
-    private func store(_ text: String, at index: Int) { texts[index] = text }
+    private func store(_ text: String, at index: Int, isFinal: Bool) {
+        texts[index] = text
+        if !cancelled, !isFinal, !text.isEmpty {
+            onSegment?(Segment(index: index, text: text))
+        }
+    }
     private func fail(_ error: Error) { failure = failure ?? error }
+
+    private static let trailingAbbreviations: Set<String> = [
+        "mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "jr.", "sr.",
+        "vs.", "etc.", "inc.", "ltd.", "co.",
+        "a.m.", "p.m.", "e.g.", "i.e.", "u.s.",
+    ]
+
+    private static let leadingFillers: Set<String> = [
+        "um", "umm", "ummm", "uh", "uhh", "uhhh", "uhm", "erm", "er", "hmm", "hm", "mm",
+    ]
+
+    /// Joins independently punctuated ASR segments into a single transcript, stripping a stray
+    /// trailing period when the next segment continues the same sentence.
+    public static func joinSegments(_ segments: [String]) -> String {
+        let nonEmpty =
+            segments
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard var joined = nonEmpty.first else { return "" }
+
+        for next in nonEmpty.dropFirst() {
+            if endsWithStrayPeriod(joined), startsWithContinuation(next) {
+                joined.removeLast()
+            }
+            joined.append(" ")
+            joined.append(next)
+        }
+        return joined
+    }
+
+    private static func endsWithStrayPeriod(_ segment: String) -> Bool {
+        guard segment.hasSuffix("."), !segment.hasSuffix("..") else { return false }
+        guard let lastToken = segment.split(whereSeparator: \.isWhitespace).last else { return false }
+        let core = lastToken.drop(while: { !$0.isLetter && !$0.isNumber })
+        guard core.count > 1, core.last == "." else { return false }
+
+        let lower = core.lowercased()
+        if trailingAbbreviations.contains(lower) { return false }
+        if lower.hasSuffix("a.m.") || lower.hasSuffix("p.m.") {
+            let prefix = lower.dropLast(4)
+            if !prefix.isEmpty, prefix.allSatisfy(\.isNumber) { return false }
+        }
+
+        let stem = core.dropLast()
+        if let lastChar = stem.last, lastChar.isUppercase {
+            if stem.count == 1 || stem.dropLast().last == "." { return false }
+        }
+        return true
+    }
+
+    private static func startsWithContinuation(_ segment: String) -> Bool {
+        for token in segment.split(whereSeparator: \.isWhitespace) {
+            var candidate = token
+            if candidate.last == "," || candidate.last == "." {
+                candidate = candidate.dropLast()
+            }
+            if leadingFillers.contains(candidate.lowercased()) {
+                continue
+            }
+            return token.first?.isLowercase == true
+        }
+        return false
+    }
 }

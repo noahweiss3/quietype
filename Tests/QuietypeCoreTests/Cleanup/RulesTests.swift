@@ -152,6 +152,196 @@ final class RulesTests: XCTestCase {
         }
     }
 
+    func testOrdinaryProseThatSharesCueWordsStaysOnTheFastPath() {
+        for text in [
+            // "sorry" as an apology
+            "I'm sorry about the mix-up with the cabin reservation, I'll call them back first thing tomorrow.",
+            "Thanks for the notes, sorry for the delay. I'll review them tonight.",
+            "Hey Sam, sorry I missed your call. Let's talk tomorrow.",
+            // "actually" stressing a verb
+            "The demo went well. I actually really enjoyed the talk.",
+            "I read your proposal and that actually makes sense to me.",
+            "The patch looks fine, but we haven't actually tested it on staging.",
+            // the next step, not an afterthought
+            "Update the schema, and add an index on the email column.",
+            "We shipped the fix. Add a test for the edge case next.",
+            // "like" as a comparison
+            "The new flow works just like we discussed last week.",
+            "Think of it as a queue, it's like a cache for writes.",
+            "I worked with Dan for years, he was like a mentor to me.",
+            // "you know" and "sort of" as ordinary words
+            "Do you know when the build finishes?",
+            "As you know, the launch moved to Friday.",
+            "I'll finish the draft tonight and let you know tomorrow.",
+            "Before we commit, what sort of timeline are we looking at?",
+            // a narrowing word before a bare "that", "one" or "this"; "drop" as putting down
+            "The release is ready. Without that, we would be stuck.",
+            "Thanks for the update. Just one quick question about the budget.",
+            "The review went well. Only one issue came up.",
+            "We can ship the patch next week, not this week.",
+            "I finished the slides. Drop it in Slack when you get a chance.",
+            // "first … second" and "the following" that aren't lists
+            "The first thing I noticed, wait a second, was the logo.",
+            "We'll ship on Monday and review it the following Tuesday.",
+            "I joined the team in March and the following month we shipped.",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [], text)
+        }
+    }
+
+    func testTightenedCuesStillCatchCorrectionsListsAndFillers() {
+        for text in [
+            "The total comes to 40 dollars, sorry, 45.",
+            "the review is on tuesday sorry wednesday afternoon",
+            "we need twelve licenses no sorry fifteen licenses for the design team",
+            "Book a table for four, actually make it six people.",
+            "add onions peppers and olives to the pizza actually drop the olives",
+            "book the room for monday no tuesday at ten no actually eleven",
+            "Bring snacks. Oh, and also drinks.",
+            "Get the milk, wait, add the bread too.",
+            "We have the report and the slides. Drop that.",
+            "Keep the intro and the demo. Not the last one.",
+            "Grab two coffees and a muffin, just the coffees.",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [.correction], text)
+        }
+        for text in [
+            "First eggs, second milk, third bread.",
+            "Can you pick up the following, eggs, oat milk, and bananas.",
+            "Please bring the following: chairs, tables and a projector.",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [.list], text)
+        }
+        for text in [
+            "The demo was like really smooth and like everyone loved it.",
+            "It's, you know, kind of a big deal for the team, you know?",
+            "i was you know kind of worried about the deadline but you know it's fine now",
+            "It was sort of a mess, but we fixed it.",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [.filler], text)
+        }
+    }
+
+    func testNaturalListIntrosReachTheLLM() {
+        for text in [
+            "Grocery list, bananas, avocados, and onions.",
+            "Here's my shopping list. Milk, eggs, and bread.",
+            "Can you add these to my grocery list? Bananas, avocados, onions, and cherries.",
+            "The packing list is socks, a charger, and a rain jacket.",
+            "Today's to-do list: call the bank, renew the passport, book the vet.",
+            "And then three other things to get, thing one, thing two, and thing three.",
+            "Things to remember: water the plants, lock the door, and feed the cat.",
+            "There are a couple of things I'd like to see, faster search and better icons.",
+            "We have four things to cover. Budget, hiring, the launch, and the offsite.",
+            "One thing is the logo is too small. Another thing is the colors clash.",
+            "The one thing I'd change is the header. The second thing is the font. The last thing is spacing.",
+            "grocery list eggs milk and bread",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [.list], text)
+        }
+    }
+
+    func testMentioningAListOrThingsStaysOnTheFastPath() {
+        for text in [
+            "Did you see the grocery list?",
+            "I left the shopping list on the counter.",
+            "my grocery list is on the fridge",
+            "I have a couple of things to do today.",
+            "There are three things to remember about the launch.",
+            "One thing led to another and we missed the train.",
+            "It's been one thing after another this week.",
+            "The last thing I want is another delay.",
+            "Add headphones, a case, and a cable to the cart.",
+            "We talked about pricing, hiring, and the offsite.",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [], text)
+        }
+    }
+
+    func testTakeBacksFromASpokenListReachTheLLM() {
+        for text in [
+            "And then three other things to get, thing one, uh, thing two, and thing three. "
+                + "Actually scratch that uh not thing too.",
+            "I want to say thing one, thing two, thing three. actually scratch that, uh, no thing too. "
+                + "Uh and yeah, I think this is going to be a decent length transcription.",
+            "Um, can you add these to my grocery list? Uh, bananas, avocados, onions, tomatoes, grapes, and cherries. "
+                + "actually uh remove the tomatoes.",
+            "Today's to-do list: call the bank, renew the passport, book the vet. Take the vet off.",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [.correction, .list], text)
+        }
+    }
+
+    func testAMisheardItemNumberInATakeBackIsSpelledLikeTheItem() {
+        XCTAssertEqual(
+            clean(
+                "Three things to get, thing one, thing two, and thing three. "
+                    + "Actually scratch that uh not thing too."),
+            "Three things to get, thing one, thing two, and thing three. Actually scratch that not thing two.")
+        XCTAssertEqual(
+            clean(
+                "I want thing one, thing two, thing three. actually scratch that, uh, no thing too. "
+                    + "Uh and yeah, hi."),
+            "I want thing one, thing two, thing three. actually scratch that, no thing two. And yeah, hi.")
+        XCTAssertEqual(
+            clean("Open gate three and gate four. Take gate for off."),
+            "Open gate three and gate four. Take gate four off.")
+        XCTAssertEqual(clean("Keep slide 1 and slide 2, skip slide to."), "Keep slide 1 and slide 2, skip slide 2.")
+        for text in [
+            // nothing called "Sam two" was said
+            "Invite Sam and Priya. Actually, not Sam too.",
+            // not a take-back
+            "I finished step two. I liked step too.",
+            // the phrase goes on
+            "We have plan two ready. There is no plan to change it.",
+            "Gate four is open. There is no gate for the cars.",
+        ] {
+            XCTAssertEqual(clean(text), text)
+        }
+    }
+
+    func testAGreetingWithASignOffReachesTheLLM() {
+        for text in [
+            "Hi Sarah, the contract looks good. Best, Sam",
+            "Hey team, the build is green again. Thanks, Noah.",
+            "Dear Tom, I'll send the files tomorrow. Kind regards, Alex Kim.",
+            "Hello Maria I'll call you on Monday. Cheers, Alex",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [.formatting], text)
+        }
+        for text in [
+            "Hi Sarah, quick question about the budget.",
+            "Hi Sarah, that works for me. Thanks again!",
+            "Hey, that works for me. Thanks, Sarah.",
+            "Hi Sam, that plan sounds best to me.",
+            "The contract looks good. Best, Sam",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [], text)
+        }
+    }
+
+    func testOnlyLongDictationsOfThreeOrMoreSentencesReachTheLLMForParagraphs() {
+        let long =
+            "The kitchen remodel finished on Friday and the counters look great. The painters start on the hallway "
+            + "next week, so we need to clear the shelves. Our neighbors offered to store the boxes in their garage."
+        XCTAssertEqual(Rules.apply(long).cues, [.formatting])
+        // The last sentence counts without its period.
+        XCTAssertEqual(Rules.apply(String(long.dropLast())).cues, [.formatting])
+
+        for text in [
+            // three sentences, under 30 words
+            "The remodel is done. The counters look great. The painters start on Monday.",
+            // 30 words or more, two sentences
+            "The kitchen remodel finished on Friday and the counters look great, even though the tiles came late. "
+                + "The painters start on the hallway next week, so we need to clear the shelves before then.",
+            // "Dr." and "p.m." don't end a sentence
+            "I'm seeing Dr. Patel at 3 p.m. on Thursday and Mr. Lee at 5 p.m. on Friday, so the best time to visit the "
+                + "warehouse is early next week. Let me know which day works.",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [], text)
+        }
+    }
+
     func testAFillerPausingACorrectionKeepsItsComma() {
         let rephrase = Rules.apply("Hi Sam, I was going to ask if you, um, let me rephrase that. Are you free Monday?")
         XCTAssertEqual(rephrase.text, "Hi Sam, I was going to ask if you, let me rephrase that. Are you free Monday?")
@@ -222,6 +412,157 @@ final class RulesTests: XCTestCase {
             "The car came to a full stop.",
             "Swap the em dash for a hyphen.",
         ] {
+            XCTAssertEqual(Rules.apply(text).cues, [], text)
+        }
+    }
+
+    func testStopwordAfterQualifierDoesNotTriggerRetraction() {
+        XCTAssertEqual(
+            Rules.apply("I sent a prompt to you, just to clarify what changed.").cues,
+            []
+        )
+        XCTAssertEqual(
+            Rules.apply("It works in practice, not in theory.").cues,
+            []
+        )
+    }
+
+    // MARK: Keeping fillers
+
+    func testKeepingFillersLeavesThemAsSpoken() {
+        for text in [
+            "Um, so we should ship it.",
+            "I was, uh, thinking about it.",
+            "We could uh meet on Tuesday.",
+            "Uh.",
+        ] {
+            let result = Rules.apply(text, removeFillers: false)
+            XCTAssertEqual(result.text, text)
+            XCTAssertEqual(result.cues, [], text)
+        }
+    }
+
+    func testKeepingFillersSuppressesOnlyTheFillerCue() {
+        for text in [
+            "I like it, you know.",
+            "It was sort of a mess, but we fixed it.",
+            "See if there's like an easier way.",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [.filler], text)
+            XCTAssertEqual(Rules.apply(text, removeFillers: false).cues, [], text)
+        }
+        XCTAssertEqual(
+            Rules.apply("That was, I don't know, maybe 30 seconds.", removeFillers: false).text,
+            "That was, I don't know, maybe 30 seconds.")
+        XCTAssertEqual(
+            Rules.apply("It's an actual little Like, uh thing.", removeFillers: false).text,
+            "It's an actual little Like, uh thing.")
+        XCTAssertEqual(Rules.apply("Meet at 3, no wait, 4, you know.", removeFillers: false).cues, [.correction])
+        XCTAssertEqual(Rules.apply("I did just do... With the last prompt", removeFillers: false).cues, [.correction])
+        XCTAssertEqual(Rules.apply("First eggs, second milk, third bread.", removeFillers: false).cues, [.list])
+        XCTAssertEqual(Rules.apply("Hi new paragraph thanks", removeFillers: false).cues, [.formatting])
+    }
+
+    func testKeepingFillersStillCollapsesStuttersAndResolvesNumberPauses() {
+        XCTAssertEqual(
+            Rules.apply("Um, I I think the the plan works.", removeFillers: false).text, "Um, I think the plan works.")
+        XCTAssertEqual(
+            Rules.apply("Um, put it with the with the rest.", removeFillers: false).text, "Um, put it with the rest.")
+        let number = Rules.apply("The table is for six people, uh, eight.", removeFillers: false)
+        XCTAssertEqual(number.text, "The table is for six people, uh, eight.")
+        XCTAssertEqual(number.cues, [.correction])
+    }
+
+    // MARK: Phrase stutters
+
+    func testCollapsesARepeatedPairOfWords() {
+        XCTAssertEqual(clean("with the um with the the chat bubble"), "with the chat bubble")
+        XCTAssertEqual(
+            clean("It should be left aligned with the um with the the chat bubble."),
+            "It should be left aligned with the chat bubble.")
+        XCTAssertEqual(clean("Can we can we meet on Friday?"), "Can we meet on Friday?")
+        XCTAssertEqual(clean("I want to want to see it."), "I want to see it.")
+        XCTAssertEqual(clean("We met in the in the in the morning."), "We met in the morning.")
+        XCTAssertEqual(clean("It broke (in the in the end)."), "It broke (in the end).")
+        XCTAssertEqual(clean("I left it on the on the, uh, desk."), "I left it on the desk.")
+    }
+
+    func testKeepsPhrasesThatRepeatOnPurpose() {
+        for text in [
+            "Go through it step by step by Friday.",
+            "Check them one by one by one.",
+            "We went over and over and over it.",
+            "I see it day after day after work.",
+            "Let's meet face to face to talk it through.",
+            "I have calls back to back to back.",
+            "If you know you know.",
+            "When it rains it rains.",
+            "They sang New York New York at the end.",
+            "The code is five one five one.",
+            "Call 555 12 555 12 now.",
+            "Put it with the, with the others.",
+            "What we have is what we need.",
+        ] {
+            XCTAssertEqual(clean(text), text)
+        }
+    }
+
+    // MARK: False starts and filler cues
+
+    func testAnEllipsisFalseStartReachesTheLLM() {
+        for text in [
+            "I did just do... With the last prompt",
+            "For what it's worth, I did just do... Um, with my last full prompt it worked.",
+            "We could try… Let's ask Sam first.",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [.correction], text)
+        }
+        // Nothing before it, or nothing after it, to restart.
+        for text in ["... So that went well.", "I'm not sure about that..."] {
+            XCTAssertEqual(Rules.apply(text).cues, [], text)
+        }
+    }
+
+    func testFillerLikeAfterThereReachesTheLLM() {
+        for text in [
+            "See if there's like an easier way.",
+            "I wonder if there’s, like, a shortcut.",
+            "Are there like weekly goals?",
+            "Is there like a dark mode?",
+        ] {
+            XCTAssertEqual(Rules.apply(text).cues, [.filler], text)
+        }
+        for text in ["There's nothing like it.", "Are there any like this one?", "I like the new layout."] {
+            XCTAssertEqual(Rules.apply(text).cues, [], text)
+        }
+    }
+
+    func testRemovesMidSentencePausedLikeDeterministically() {
+        let paused = Rules.apply("It's an actual little Like, uh thing.")
+        XCTAssertEqual(paused.text, "It's an actual little thing.")
+        XCTAssertEqual(paused.cues, [])
+        XCTAssertEqual(clean("It's a small Like, thing."), "It's a small thing.")
+        XCTAssertEqual(clean("The song is called Like a Prayer."), "The song is called Like a Prayer.")
+        XCTAssertEqual(clean("Like, I think it works."), "Like, I think it works.")
+    }
+
+    func testRemovesParentheticalIDontKnowHedgeDeterministically() {
+        XCTAssertEqual(
+            clean("That was, I don't know, maybe 30 or 40 seconds."),
+            "That was maybe 30 or 40 seconds.")
+        XCTAssertEqual(
+            clean("That was, I don’t know, maybe a minute."),
+            "That was maybe a minute.")
+        XCTAssertEqual(
+            clean("That took, um, I don't know, uh, maybe a minute."),
+            "That took maybe a minute.")
+        for text in [
+            "I don't know how to fix it.",
+            "Honestly, I don't know how to fix it.",
+            "I don't know, maybe tomorrow.",
+            "She asked, but I don't know.",
+        ] {
+            XCTAssertEqual(clean(text), text)
             XCTAssertEqual(Rules.apply(text).cues, [], text)
         }
     }

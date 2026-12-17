@@ -24,16 +24,20 @@ public struct RulesResult: Equatable, Sendable {
 /// It is deliberately conservative: anything that needs judgement is left for the LLM and
 /// flagged with a cue instead.
 public enum Rules {
-    public static func apply(_ raw: String) -> RulesResult {
+    /// With `removeFillers` off, "um" and "you know" stay as spoken and raise no cue; everything
+    /// else (stutters, take-backs, the other cues) works the same.
+    public static func apply(_ raw: String, removeFillers: Bool = true) -> RulesResult {
         var text = raw.replacingOccurrences(of: "\n", with: " ").collapsingSpaces
         text = applyStartOver(text)
         text = dropOpeningCommand(text)
+        if removeFillers { text = removePausedFillers(text) }
         var words = Words.split(text)
         let pausedCorrection = words.indices.contains { isNumberCorrectionPause(words, at: $0) }
-        words = removeFillers(words)
+        if removeFillers { words = Self.removeFillers(words) }
         words = collapseStutters(words)
         text = applyTrailingRetraction(Words.join(words))
-        var cues = detectCues(text)
+        text = restoringMisheardItemNumbers(text)
+        var cues = detectCues(text, removeFillers: removeFillers)
         if pausedCorrection { cues.insert(.correction) }
         return RulesResult(text: text, cues: cues)
     }
@@ -135,7 +139,7 @@ public enum Rules {
     ]
 
     /// A sentence end, not the period of "Mr." or "p.m." or an initial.
-    private static func endsSentence(_ word: Word) -> Bool {
+    static func endsSentence(_ word: Word) -> Bool {
         guard word.endsSentence else { return false }
         if word.trailing.first == ".", abbreviations.contains(word.lower) { return false }
         if word.trailing.first == ".", word.core.count == 1, word.isCapitalized { return false }
@@ -145,6 +149,21 @@ public enum Rules {
     // MARK: Fillers
 
     static let fillers: Set<String> = ["um", "umm", "ummm", "uh", "uhh", "uhhh", "uhm", "erm", "er", "hmm", "hm", "mm"]
+
+    // Comma-delimited spoken fillers that carry no meaning: a mid-sentence capitalized "Like,"
+    // after a pause ("actual little Like, uh thing") and parenthetical ", I don't know," hedges
+    // ("that was, I don't know, maybe 30 seconds"), not literal statements ("I don't know how").
+    private static let pausedFillers = try! NSRegularExpression(
+        pattern:
+            #"(?<=[\p{L}\p{N}])(?:\s+(?-i:Like),\s+|,\s*(?:(?:um+|uh+)\s*,\s*)*i\s+don['’]t\s+know\s*,\s*(?:(?:um+|uh+)\s*,\s*)*)(?=\S)"#,
+        options: [.caseInsensitive]
+    )
+
+    static func removePausedFillers(_ text: String) -> String {
+        pausedFillers.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " "
+        ).collapsingSpaces
+    }
 
     // A comma after one of these is real ("So, we ..."); after other words it was only there
     // because the transcriber punctuated the pause around a filler ("I was, um, thinking").
@@ -255,7 +274,64 @@ public enum Rules {
             }
             out.append(word)
         }
+        return collapsePhraseStutters(out)
+    }
+
+    // "step by step by Friday", "day after day after work": the linker belongs to the idiom.
+    private static let reduplicatingLinkers: Set<String> = ["by", "after", "and", "upon"]
+
+    // "meet face to face to talk", "back to back to back". Verbs do stutter before "to"
+    // ("want to want to"), so only these are left alone.
+    private static let reduplicatedBeforeTo: Set<String> = [
+        "face", "back", "door", "end", "peer", "head", "side", "day", "week", "month", "year", "one",
+        "wall", "coast", "point", "person", "business",
+    ]
+
+    // "if you know you know", "when it rains it rains".
+    private static let repeatingClauseOpeners: Set<String> = [
+        "if", "when", "whenever", "once", "what", "whatever", "where", "wherever", "how", "who", "whoever",
+    ]
+
+    /// Collapses a repeated pair of words: "with the with the chat" → "with the chat". Runs after
+    /// single-word stutters are gone, which is what lines up "with the with the the chat".
+    private static func collapsePhraseStutters(_ input: [Word]) -> [Word] {
+        var out: [Word] = []
+        for word in input {
+            out.append(word)
+            guard out.count >= 4 else { continue }
+            let start = out.count - 4
+            let before = start > 0 ? out[start - 1] : nil
+            guard isPhraseStutter(out[start], out[start + 1], out[start + 2], out[start + 3], after: before) else {
+                continue
+            }
+            var first = out[start + 2]
+            var second = out[start + 3]
+            if out[start].isCapitalized { first.capitalize() }
+            if out[start + 1].isCapitalized { second.capitalize() }
+            first.leading = out[start].leading
+            second.leading = out[start + 1].leading
+            out.replaceSubrange(start..., with: [first, second])
+        }
         return out
+    }
+
+    private static func isPhraseStutter(_ a: Word, _ b: Word, _ c: Word, _ d: Word, after before: Word?) -> Bool {
+        guard a.lower == c.lower, b.lower == d.lower, a.lower != b.lower,
+            a.trailing.isEmpty, b.trailing.isEmpty, c.leading.isEmpty, d.leading.isEmpty,
+            a.core.contains(where: \.isLetter), b.core.contains(where: \.isLetter)
+        else { return false }
+        // Digits read aloud: "five one five one".
+        if isNumber(a), isNumber(b) { return false }
+        // A name said twice: "New York New York".
+        if [a, b, c, d].allSatisfy(\.isCapitalized), b.lower != "i" { return false }
+        if reduplicatingLinkers.contains(b.lower) { return false }
+        if b.lower == "to", reduplicatedBeforeTo.contains(a.lower) { return false }
+        if let before, before.trailing.isEmpty {
+            if repeatingClauseOpeners.contains(before.lower) { return false }
+            // The rest of a repeat kept above, one word along: "one [by one by one]".
+            if before.lower == b.lower { return false }
+        }
+        return true
     }
 
     // MARK: Fallback corrections

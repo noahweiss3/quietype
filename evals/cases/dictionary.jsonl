@@ -1,0 +1,10 @@
+{"id":"dict-host-versailles","category":"dictionary-positive","input":"Can we host this on Versailles?","vocabulary":["Vercel"],"must":["Vercel"],"must_not":["Versailles"]}
+{"id":"dict-preview-for-sale","category":"dictionary-positive","input":"Spin up a for sale preview deploy.","vocabulary":["Vercel"],"must":["Vercel preview"],"must_not":["for sale"]}
+{"id":"dict-deploy-her-sale","category":"dictionary-positive","input":"Deploy it to her sale and send me the link.","vocabulary":["Vercel"],"must":["Vercel"],"must_not":["her sale"]}
+{"id":"dict-branch-versailles","category":"dictionary-positive","input":"Push the branch and Versailles will build it.","vocabulary":["Vercel"],"must":["Vercel"],"must_not":["Versailles"]}
+{"id":"dict-her-sell-build","category":"dictionary-positive","input":"Use her sell to deploy the website.","vocabulary":["Vercel"],"must":["Vercel"],"must_not":["her sell"]}
+{"id":"dict-palace","category":"dictionary-negative","input":"The Palace of Versailles was stunning.","vocabulary":["Vercel"],"must":["Versailles"],"must_not":["Vercel"]}
+{"id":"dict-house","category":"dictionary-negative","input":"Our house is finally for sale.","vocabulary":["Vercel"],"must":["for sale"],"must_not":["Vercel"]}
+{"id":"dict-sale-prices","category":"dictionary-negative","input":"Tell her sale prices end Friday.","vocabulary":["Vercel"],"must":["sale prices"],"must_not":["Vercel"]}
+{"id":"dict-honeymoon","category":"dictionary-negative","input":"We visited Versailles on our honeymoon.","vocabulary":["Vercel"],"must":["Versailles"],"must_not":["Vercel"]}
+{"id":"dict-her-sell-property","category":"dictionary-negative","input":"Help her sell the house next month.","vocabulary":["Vercel"],"must":["her sell"],"must_not":["Vercel"]}

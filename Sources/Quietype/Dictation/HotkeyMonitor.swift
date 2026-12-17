@@ -15,6 +15,9 @@ final class HotkeyMonitor {
         }
     }
     var onAction: (HotkeyStateMachine.Action) -> Void = { _ in }
+    /// The dictation key went down while nothing was in progress: the first tap of a possible
+    /// double-tap, or the start of a hold. Lets slow-starting work (the lip-sample camera) begin early.
+    var onFirstPress: () -> Void = {}
 
     private var machine: HotkeyStateMachine
     private var monitors: [Any] = []
@@ -69,6 +72,7 @@ final class HotkeyMonitor {
         let down = event.modifierFlags.contains(key.flag)
         guard down != keyIsDown else { return }
         keyIsDown = down
+        if down, machine.state == .idle { onFirstPress() }
         dispatch(down ? machine.keyDown(at: event.timestamp) : machine.keyUp(at: event.timestamp))
     }
 

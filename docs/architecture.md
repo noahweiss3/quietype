@@ -137,7 +137,7 @@ Everything that needs a model or hardware sits behind a small protocol in `Quiet
 | What | Where |
 |---|---|
 | Cleanup models | `~/Library/Application Support/Quietype/Models/` |
-| Dictation history (last 100, plain JSON; not written while *Keep history* is off) | `~/Library/Application Support/Quietype/history.json` |
+| Dictation history (last 1,000, plain JSON; not written while *Keep history* is off) | `~/Library/Application Support/Quietype/history.json` |
 | History that couldn't be read, kept aside (removed by Clear History) | `~/Library/Application Support/Quietype/history.unreadable-<yyyyMMdd-HHmmss>.json` |
 | Saved meetings (Markdown) | `~/Library/Application Support/Quietype/Meetings/` |
 | Speech models | FluidAudio's cache in `~/Library/Application Support/FluidAudio/` |

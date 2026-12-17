@@ -13,9 +13,16 @@ public struct SpeechSegmenter: Sendable {
     public let minSegment: TimeInterval
     /// RMS below this always counts as silence.
     public let silenceFloor: Float
-    /// When set, a segment that runs this long without a pause is cut at its quietest moment in
-    /// the last couple of seconds. Meetings need it; dictation ends when the key is released.
+    /// When set, a segment that runs this long without a pause is cut at a brief breath pause past
+    /// 75% of the limit, or at its quietest moment in the last couple of seconds.
     public let maxSegment: TimeInterval?
+
+    /// Tuned for live dictation: catches shorter pauses between sentences so earlier stretches can
+    /// transcribe and prefill the cleanup model while the speaker keeps talking, and caps
+    /// uninterrupted stretches at 12 seconds.
+    public static let dictation = SpeechSegmenter(
+        minPause: 0.35, minSegment: 2.5, silenceFloor: 0.004, maxSegment: 12
+    )
 
     /// Loudness is measured over frames this long.
     private static let frameMilliseconds = 30
@@ -96,7 +103,17 @@ public struct SpeechSegmenter: Sendable {
             if let maxSegment {
                 recentFrames.append((frameStart, level))
                 if recentFrames.count > 2000 / Self.frameMilliseconds { recentFrames.removeFirst() }
-                if Double(samplesSeen - segmentStart) >= maxSegment * Double(sampleRate) {
+                let segmentSamples = Double(samplesSeen - segmentStart)
+                // Accept a brief breath pause once past 75% of `maxSegment`, before resorting to a
+                // forced cut at the limit.
+                if segmentSamples >= maxSegment * 0.75 * Double(sampleRate),
+                    silentFrames >= max(3, pauseFrames / 2),
+                    let pauseStart = silenceStart, pauseStart > segmentStart
+                {
+                    let cut = pauseStart + (samplesSeen - pauseStart) / 2
+                    closed.append(segmentStart..<cut)
+                    segmentStart = cut
+                } else if segmentSamples >= maxSegment * Double(sampleRate) {
                     // Between words is quieter than inside one, so the quietest frame is the best cut.
                     let quietest = recentFrames.filter { $0.start > segmentStart }.min { $0.level < $1.level }
                     let cut = quietest.map { $0.start + frameLength / 2 } ?? samplesSeen

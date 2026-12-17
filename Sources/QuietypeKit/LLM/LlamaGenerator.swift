@@ -39,7 +39,7 @@ public final class LlamaGenerator: TextGenerator, @unchecked Sendable {
         try session.decode(tokens, at: 0, allLogits: false)
         // Updated notes repeat much of the current notes, so drafting from the prompt pays off.
         let (output, stats) = try session.generate(
-            first: session.argmax(at: -1),
+            first: try session.argmax(at: -1),
             position: tokens.count,
             source: tokens,
             maxTokens: maxTokens,

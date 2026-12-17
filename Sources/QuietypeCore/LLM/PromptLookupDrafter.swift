@@ -7,15 +7,19 @@
 public struct PromptLookupDrafter: Sendable {
     public var maxNgram: Int
     public var maxDraft: Int
+    /// Cap on draft length when only a single token matches, since 1-token matches are weak
+    /// evidence and often diverge within a few tokens.
+    public var singleTokenMaxDraft: Int
 
     /// Where the last accepted draft ended in the source, so a copy keeps moving forward
     /// instead of jumping back to an earlier occurrence of a common n-gram.
     private var cursor = 0
     private var lastDraftStart = 0
 
-    public init(maxNgram: Int = 3, maxDraft: Int = 12) {
+    public init(maxNgram: Int = 4, maxDraft: Int = 12, singleTokenMaxDraft: Int = 3) {
         self.maxNgram = maxNgram
         self.maxDraft = maxDraft
+        self.singleTokenMaxDraft = singleTokenMaxDraft
     }
 
     /// Returns up to `maxDraft` tokens predicted to follow `generated`, looked up in `source`.
@@ -37,10 +41,14 @@ public struct PromptLookupDrafter: Sendable {
                 }
                 start += 1
             }
-            // Single-token matches are weak evidence; only trust them when they move forward.
+            // Single-token matches are weak evidence; only trust them when they move forward, and
+            // cap their draft length so a lucky match doesn't overshoot.
             if let end = best, n > 1 || end >= cursor {
+                let limit = n == 1 ? min(maxDraft, singleTokenMaxDraft) : maxDraft
+                guard limit > 0 else { return [] }
                 lastDraftStart = end
-                return Array(source[end..<min(source.count, end + maxDraft)])
+                let count = min(source.count - end, limit)
+                return Array(source[end..<(end + count)])
             }
         }
         return []

@@ -49,5 +49,9 @@
   "meetings": {
     "total": 33,
     "known_failures": []
+  },
+  "dictionary": {
+    "total": 10,
+    "known_failures": []
   }
 }

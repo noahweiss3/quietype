@@ -31,6 +31,7 @@ public actor ParakeetTranscriber: SpeechTranscriber {
 
     public private(set) var variant: Variant?
     private var manager: AsrManager?
+    private var decoderLayerCount = 2
     /// The variant asked for most recently. Loads overlap when the user switches models, and one
     /// that finishes after a newer request must not replace it.
     private var requested: Variant?
@@ -59,6 +60,7 @@ public actor ParakeetTranscriber: SpeechTranscriber {
         guard requested == variant else { throw CancellationError() }
         guard self.variant != variant || manager == nil else { return } // a duplicate request installed it
         manager = loaded
+        decoderLayerCount = await loaded.decoderLayerCount
         self.variant = variant
 
         // The first inference compiles and warms up the Neural Engine path; do it now, not on
@@ -92,7 +94,7 @@ public actor ParakeetTranscriber: SpeechTranscriber {
         var audio = samples
         // Parakeet needs at least a second of audio; pad short clips with silence.
         if audio.count < 16_000 { audio += [Float](repeating: 0, count: 16_000 - audio.count) }
-        var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+        var state = TdtDecoderState.make(decoderLayers: decoderLayerCount)
         let result = try await manager.transcribe(audio, decoderState: &state)
         return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }

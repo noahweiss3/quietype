@@ -11,11 +11,21 @@ final class AppController: ObservableObject {
     let hud = RecordingHUD()
     let meeting: MeetingController
     let cleanup: CleanupModelLoader
+    /// Real words, which the dictionary's sound-alike fixes and suggestions leave alone.
+    let knownWords: KnownWords
+    /// Words the history suggests adding to the dictionary, shared by Settings and the menu bar.
+    let suggestions: DictionarySuggestionsModel
+    /// Opt-in webcam clips for lip-reading research, shared by dictation and the session window
+    /// since both use the one camera.
+    let lipSampleRecorder = LipSampleRecorder()
 
     @Published private(set) var speechState: ModelState = .notLoaded
     @Published private(set) var history: [HistoryEntry] = []
     /// Why history couldn't be read, saved or cleared, for the History tab.
     @Published private(set) var historyError: String?
+    @Published private(set) var usageStats = UsageStats()
+    /// Why local usage stats couldn't be read, saved or cleared, for the Insights tab.
+    @Published private(set) var usageStatsError: String?
     @Published private(set) var isRecording = false
     @Published private(set) var accessibilityGranted = Permissions.accessibilityGranted
     @Published private(set) var microphoneGranted = Permissions.microphoneGranted
@@ -26,21 +36,29 @@ final class AppController: ObservableObject {
     private let hotkey: HotkeyMonitor
     private let recorder = AudioRecorder()
     private let historyStore: HistoryStore
+    private let usageStore: UsageStatsStore
     private var cancellables: Set<AnyCancellable> = []
 
     // The dictation in progress.
     private var live: LiveTranscription?
+    private var session: LiveDictationSession?
+    private var sessionHadCleaner = false
     private var feeder: Task<Void, Never>?
     private var targetBundleID: String?
     private var recordingStarted = Date()
     private var dictationTask: Task<Void, Never>?
     /// Why the saved history couldn't be read at launch; kept until history is cleared.
     private var historyLoadError: String?
+    /// Why the saved usage stats couldn't be read at launch; kept until stats are reset.
+    private var usageLoadError: String?
     /// The last text pasted this session, for Paste Last Dictation when history is off.
     private var lastDictation: String?
 
     init(settings: AppSettings) {
         self.settings = settings
+        let knownWords = KnownWords()
+        self.knownWords = knownWords
+        suggestions = DictionarySuggestionsModel(settings: settings, knownWords: knownWords)
         let transcriber = ParakeetTranscriber()
         self.transcriber = transcriber
         let meeting = MeetingController(transcriber: transcriber)
@@ -52,19 +70,34 @@ final class AppController: ObservableObject {
             doubleTapEnabled: settings.doubleTapEnabled)
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         historyStore = HistoryStore(url: support.appendingPathComponent("Quietype/history.json"))
+        usageStore = UsageStatsStore(url: support.appendingPathComponent("Quietype/usage.json"))
         do {
             history = try historyStore.load()
         } catch {
             historyLoadError = error.localizedDescription
             historyError = historyLoadError
         }
+        do {
+            if settings.trackUsageStats {
+                usageStats = try usageStore.loadOrSeed(from: history)
+            } else {
+                usageStats = try usageStore.load() ?? UsageStats()
+            }
+        } catch {
+            usageLoadError = error.localizedDescription
+            usageStatsError = usageLoadError
+        }
 
         hotkey.onAction = { [weak self] action in self?.handle(action) }
+        hotkey.onFirstPress = { [weak self] in self?.prewarmLipSample() }
         recorder.onLevel = { [weak self] level in
             DispatchQueue.main.async { self?.hud.model.push(level: level) }
         }
 
         settings.$dictationKey.dropFirst().sink { [weak self] key in self?.hotkey.key = key }.store(in: &cancellables)
+        settings.$dictionaryText.sink { [knownWords] text in
+            knownWords.setUserTerms(PersonalDictionary(parsing: text).terms)
+        }.store(in: &cancellables)
         settings.$holdToTalkEnabled.combineLatest(settings.$doubleTapEnabled).dropFirst().sink {
             [weak self] holdToTalkEnabled, doubleTapEnabled in
             self?.hotkey.setGestures(holdToTalkEnabled: holdToTalkEnabled, doubleTapEnabled: doubleTapEnabled)
@@ -75,6 +108,7 @@ final class AppController: ObservableObject {
         meeting.cannotStart = { [weak self] in self?.meetingBlocker() }
         meeting.notesGenerator = { [weak self] in try await self?.cleanup.notesGenerator() }
         meeting.onFinished = { [weak self] in self?.cleanup.releaseIfLoadedOnlyForNotes() }
+        suggestions.watch(history: $history.eraseToAnyPublisher())
     }
 
     func start() {
@@ -85,6 +119,7 @@ final class AppController: ObservableObject {
                 _ = await Permissions.requestMicrophone()
                 refreshPermissions()
             }
+            lipSampleRecorder.requestAccessIfNeeded()
             await loadSpeechModel()
             await cleanup.loadIfNeeded()
         }
@@ -100,8 +135,8 @@ final class AppController: ObservableObject {
         let variant = settings.speechModel
         speechState = .downloading(0)
         do {
-            try await transcriber.load(variant) { fraction in
-                Task { @MainActor [weak self] in
+            try await transcriber.load(variant) { [weak self] fraction in
+                Task { @MainActor in
                     // By variant, not generation: asking for the same model again joins the
                     // first request's download, whose progress arrives here.
                     guard let self, self.settings.speechModel == variant, self.speechState.isDownloading else { return }
@@ -174,6 +209,18 @@ final class AppController: ObservableObject {
         return "The speech model isn't ready yet (\(speechState.summary)). Try again when Settings shows it as Ready."
     }
 
+    /// Starts the lip-sample camera on the first tap, since it takes a couple of seconds to begin
+    /// writing frames. Thrown away if no dictation follows within the double-tap window.
+    private func prewarmLipSample() {
+        guard !isRecording, dictationTask == nil, lipSampleRecorder.isEnabled else { return }
+        lipSampleRecorder.start()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard let self, !self.isRecording, self.dictationTask == nil else { return }
+            self.lipSampleRecorder.cancel()
+        }
+    }
+
     private func startRecording() {
         guard dictationTask == nil else { return hotkey.reset() } // still pasting the previous one
         guard !meeting.isActive else {
@@ -192,20 +239,31 @@ final class AppController: ObservableObject {
         }
 
         targetBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let live = LiveTranscription(transcriber: transcriber)
+        let context = dictationContext(forBundleID: targetBundleID)
+        let activeCleaner: TextCleaner? = settings.cleanupMode == .rulesOnly ? nil : cleanup.cleaner
+        if settings.cleanupMode != .rulesOnly { cleanup.cleaner?.warmUp() }
+        let session = LiveDictationSession(cleaner: activeCleaner, context: context)
+        let live = LiveTranscription(transcriber: transcriber, segmenter: .dictation) { segment in
+            session.enqueue(segment)
+        }
         do {
             let stream = try recorder.start()
             feeder = Task.detached {
                 for await chunk in stream { await live.append(chunk) }
             }
         } catch {
+            Task { await session.cancel() }
             hotkey.reset()
             return hud.flash("Mic error: \(error.localizedDescription)")
         }
+        lipSampleRecorder.start()
         self.live = live
+        self.session = session
+        self.sessionHadCleaner = activeCleaner != nil
         recordingStarted = Date()
         isRecording = true
         hud.model.levels = hud.model.levels.map { _ in 0 }
+        hud.model.recordingStarted = recordingStarted
         hud.show(.recording(handsFree: false))
         if settings.playSounds { NSSound(named: "Tink")?.play() }
     }
@@ -213,49 +271,81 @@ final class AppController: ObservableObject {
     private func cancelRecording() {
         guard isRecording else { return }
         recorder.stop()
+        lipSampleRecorder.cancel()
         feeder?.cancel()
         feeder = nil
         if let live { Task { await live.cancel() } } // segments already queued would still run
+        if let session { Task { await session.cancel() } }
         live = nil
+        session = nil
+        sessionHadCleaner = false
         isRecording = false
+        hud.model.recordingStarted = nil
         hud.show(.hidden)
     }
 
     private func finishRecording() {
         guard isRecording, let live, let feeder else { return }
         let released = Date()
+        let session = self.session
+        let hadCleaner = self.sessionHadCleaner
         recorder.stop()
+        lipSampleRecorder.stop()
         isRecording = false
+        hud.model.recordingStarted = nil
         self.live = nil
+        self.session = nil
+        self.sessionHadCleaner = false
         self.feeder = nil
         if settings.playSounds { NSSound(named: "Pop")?.play() }
 
-        guard released.timeIntervalSince(recordingStarted) > 0.25 else { return hud.show(.hidden) }
+        guard released.timeIntervalSince(recordingStarted) > 0.25 else {
+            lipSampleRecorder.cancel()
+            feeder.cancel()
+            Task {
+                await live.cancel()
+                await session?.cancel()
+            }
+            return hud.show(.hidden)
+        }
         hud.show(.processing)
 
-        let context = DictationContext(
-            style: AppStyles.style(forBundleID: targetBundleID),
-            mode: settings.cleanupMode,
-            dictionary: settings.dictionary,
-            snippets: Snippets(settings.snippets),
-            appendTrailingSpace: settings.appendTrailingSpace
-        )
-        let processor = DictationProcessor(cleaner: settings.cleanupMode == .rulesOnly ? nil : cleanup.cleaner)
         let bundleID = targetBundleID
+        let context = dictationContext(forBundleID: bundleID)
+        let currentCleaner: TextCleaner? = settings.cleanupMode == .rulesOnly ? nil : cleanup.cleaner
 
         dictationTask = Task {
-            defer { dictationTask = nil }
+            defer {
+                dictationTask = nil
+                lipSampleRecorder.cancel() // a clip that never reached finish
+                lipSampleRecorder.requestAccessIfNeeded(after: .seconds(1)) // after the paste lands
+            }
             do {
                 await feeder.value // all audio delivered
                 let transcript = try await live.finish()
-                guard !transcript.text.isEmpty else { return hud.show(.hidden) }
+                guard !transcript.text.isEmpty else {
+                    // No speech, maybe words mouthed silently: nothing to paste, but the clip is a sample.
+                    lipSampleRecorder.finishSilent(appBundleID: bundleID, audioSeconds: transcript.audioSeconds)
+                    await session?.cancel()
+                    return hud.show(.hidden)
+                }
 
                 hud.show(.cleaningUp)
-                let processed = await processor.process(transcript.text, context: context)
+                let processed: ProcessedDictation
+                if let session, hadCleaner || currentCleaner == nil {
+                    processed = await session.finish(finalRaw: transcript.text, context: context)
+                } else {
+                    await session?.cancel()
+                    let processor = DictationProcessor(cleaner: currentCleaner)
+                    processed = await processor.process(transcript.text, context: context)
+                }
                 if !processed.text.isEmpty { Paster.paste(processed.text) }
                 hud.show(.hidden)
                 lastDictation = processed.text
-                guard settings.keepHistory else { return }
+                lipSampleRecorder.finish(
+                    transcript: processed.text, rawTranscript: transcript.text, appBundleID: bundleID,
+                    audioSeconds: transcript.audioSeconds)
+                guard settings.keepHistory || settings.trackUsageStats else { return }
 
                 let entry = HistoryEntry(
                     appBundleID: bundleID,
@@ -264,11 +354,25 @@ final class AppController: ObservableObject {
                     totalSeconds: Date().timeIntervalSince(released),
                     result: processed
                 )
-                record(entry)
+                if settings.trackUsageStats { recordUsage(entry) }
+                if settings.keepHistory { record(entry) }
             } catch {
+                await session?.cancel()
                 hud.flash("Transcription failed: \(error.localizedDescription)")
             }
         }
+    }
+
+    private func dictationContext(forBundleID bundleID: String?) -> DictationContext {
+        DictationContext(
+            style: AppStyles.style(forBundleID: bundleID),
+            mode: settings.cleanupMode,
+            dictionary: settings.dictionary,
+            snippets: Snippets(settings.snippets),
+            appendTrailingSpace: settings.appendTrailingSpace,
+            removeFillers: settings.removeFillerWords,
+            isKnownWord: knownWords.checker
+        )
     }
 
     // MARK: History
@@ -300,6 +404,31 @@ final class AppController: ObservableObject {
             historyError = nil
         } catch {
             historyError = "Couldn't clear the history: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Usage Analytics
+
+    private func recordUsage(_ entry: HistoryEntry) {
+        var updated = usageStats
+        updated.record(entry)
+        usageStats = updated
+        do {
+            try usageStore.save(updated)
+            usageStatsError = usageLoadError
+        } catch {
+            usageStatsError = "Couldn't save local usage stats: \(error.localizedDescription)"
+        }
+    }
+
+    func resetUsageStats() {
+        do {
+            try usageStore.clear()
+            usageStats = UsageStats()
+            usageLoadError = nil
+            usageStatsError = nil
+        } catch {
+            usageStatsError = "Couldn't reset usage stats: \(error.localizedDescription)"
         }
     }
 }

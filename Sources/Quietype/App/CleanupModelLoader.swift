@@ -102,11 +102,12 @@ final class CleanupModelLoader: ObservableObject {
         let model = settings.cleanupModel
         state = .downloading(0)
         guard downloads.insert(model.id).inserted else { return }
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             defer { downloads.remove(model.id) }
             do {
-                _ = try await ModelStore.download(model, replacing: replacing) { fraction in
-                    Task { @MainActor [weak self] in
+                _ = try await ModelStore.download(model, replacing: replacing) { [weak self] fraction in
+                    Task { @MainActor in
                         guard let self, self.settings.cleanupModel == model, self.state.isDownloading else { return }
                         self.state = .downloading(fraction)
                     }
