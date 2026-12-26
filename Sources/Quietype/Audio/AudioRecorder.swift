@@ -13,7 +13,9 @@ final class AudioRecorder {
     /// Latest input level (RMS), for the overlay. Called on the audio thread.
     var onLevel: (@Sendable (Float) -> Void)?
 
-    private let engine = AVAudioEngine()
+    /// Exists only while recording. Even a stopped engine keeps listening for audio device changes,
+    /// and AVFAudio can get stuck handling one, leaking memory for as long as the app stays open.
+    private var engine: AVAudioEngine?
     private var continuation: AsyncStream<[Float]>.Continuation?
     private var configurationObserver: NSObjectProtocol?
 
@@ -21,11 +23,14 @@ final class AudioRecorder {
     func start() throws -> AsyncStream<[Float]> {
         let (stream, continuation) = AsyncStream<[Float]>.makeStream()
         self.continuation = continuation
+        let engine = AVAudioEngine()
+        self.engine = engine
         do {
-            try startEngine(continuation)
+            try startEngine(engine, continuation)
         } catch {
             continuation.finish()
             self.continuation = nil
+            self.engine = nil
             throw error
         }
         // AirPods connecting or a call app switching the input stops the engine. Dictation is
@@ -38,7 +43,7 @@ final class AudioRecorder {
         return stream
     }
 
-    private func startEngine(_ continuation: AsyncStream<[Float]>.Continuation) throws {
+    private func startEngine(_ engine: AVAudioEngine, _ continuation: AsyncStream<[Float]>.Continuation) throws {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInput }
@@ -55,13 +60,14 @@ final class AudioRecorder {
     }
 
     private func restartAfterConfigurationChange() {
-        guard let continuation else { return }
+        guard let engine, let continuation else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         do {
-            try startEngine(continuation)
+            try startEngine(engine, continuation)
         } catch {
-            // No usable input any more: end the stream so the caller can say so.
+            // No usable input any more: end the stream so the caller can say so. The engine stays
+            // until `stop()`, because releasing it while it reports a change can deadlock.
             continuation.finish()
             self.continuation = nil
         }
@@ -70,8 +76,11 @@ final class AudioRecorder {
     func stop() {
         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
         configurationObserver = nil
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        engine = nil
         continuation?.finish()
         continuation = nil
     }
