@@ -24,3 +24,6 @@ __pycache__/
 .vscode/
 .idea/
 .DS_Store
+
+# Local-only data
+/.training-data/
