@@ -99,6 +99,12 @@ public actor ParakeetTranscriber: SpeechTranscriber {
         return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Clears FluidAudio's reusable `MLMultiArray` pool (`sharedMLArrayCache`) while keeping the
+    /// CoreML speech models loaded so dictation still starts instantaneously.
+    public func releaseTemporaryCaches() async {
+        await manager?.reset()
+    }
+
     /// Converts any audio file to 16 kHz mono samples.
     public static func loadAudioFile(_ url: URL) throws -> [Float] {
         try AudioConverter().resampleAudioFile(url)
