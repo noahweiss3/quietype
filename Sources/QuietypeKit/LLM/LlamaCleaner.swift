@@ -5,15 +5,33 @@ import os
 
 /// The on-device cleanup LLM.
 ///
-/// At load time the fixed part of the prompt (system prompt and examples) is evaluated once and
-/// stays in the KV cache. Each dictation reuses any matching prompt token prefix in the KV cache,
-/// verifies any provisional cleaned prefix in large batched passes, and generates the tail with
-/// calibrated prompt-lookup speculative decoding.
+/// At load time the fixed part of the prompt (system prompt and examples) is restored from the
+/// disk KV cache (or evaluated once and saved atomically) and stays in the KV cache while Hot.
+/// In Warm Standby, the `llama_context` (~466 MB) is freed while `llama_model` stays loaded so
+/// waking back to Hot only needs to recreate the context and restore the cached KV state from disk.
 ///
-/// `@unchecked Sendable` is sound because once `init` returns the llama context and KV cache
+/// `@unchecked Sendable` is sound because once `init` returns the llama model/context and KV cache
 /// bookkeeping are only touched on `queue`, a serial queue, and the mutable coordination values
 /// shared with callers sit behind `state`'s lock. Everything else is immutable.
-public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
+public final class LlamaCleaner: CleanupEngine, @unchecked Sendable {
+    public enum Residency: Equatable, Sendable {
+        /// Both `llama_model` and `llama_context` (with cached prefix KV) are resident.
+        case hot
+        /// `llama_model` is loaded, but `llama_context` has been evicted to reclaim ~466 MB.
+        case warmStandby
+    }
+
+    public struct LoadMetrics: Codable, Equatable, Sendable {
+        public var prefixCacheHit = false
+        public var calibrationCacheHit = false
+        public var prefixTokenCount = 0
+        public var contextLength = 0
+        public var modelLoadSeconds = 0.0
+        public var contextInitSeconds = 0.0
+        public var prefixRestoreSeconds = 0.0
+        public var calibrationSeconds = 0.0
+    }
+
     public struct Stats: Sendable {
         public var promptTokens = 0
         public var reusedPromptTokens = 0
@@ -26,12 +44,20 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
     }
 
     public let model: CleanupModel
-    private let session: LlamaSession
+    public let loadMetrics: LoadMetrics
+    private let llamaModel: LlamaModel
     private let queue = DispatchQueue(label: "quietype.llama", qos: .userInitiated)
-    private let prefixLength: Int
+    private let prefixTokens: [llama_token]
+    public var prefixLength: Int { prefixTokens.count }
     private let suffixTemplate: String
+    private let kvDtype: LlamaKVDtype
+    private let contextLength: Int
+    private let prefixCache: LlamaPrefixCache
+    private let prefixCacheKey: LlamaPrefixCache.PrefixKey
+    private let promptMessagesHash: String
 
     // Only touched on `queue`.
+    private var session: LlamaSession?
     private var cachedSuffix: [llama_token] = []
     private var kvHasGeneratedTokens = false
     private var warmSession: (id: UUID, outputTokens: [llama_token])?
@@ -39,13 +65,14 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
 
     private struct State {
         var speculative = true
+        var residency: Residency = .hot
         var lastStats = Stats()
         var preemptedSessions: Set<UUID> = []
         var warmTokens: [UUID: UInt64] = [:]
     }
 
     /// The app flips `speculative` or calls `preempt` from other threads while a cleanup may be
-    /// running, and `lastStats` is written on `queue` but read by callers.
+    /// running, and `lastStats` / `residency` are written on `queue` but read by callers.
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     /// Turn off to compare against plain greedy decoding.
@@ -53,6 +80,8 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
         get { state.withLock { $0.speculative } }
         set { state.withLock { $0.speculative = newValue } }
     }
+
+    public var residency: Residency { state.withLock { $0.residency } }
 
     public var lastStats: Stats { state.withLock { $0.lastStats } }
 
@@ -77,22 +106,99 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
         var expectedSpeedup: Double
     }
 
-    private init(model: CleanupModel, session: LlamaSession) throws {
+    private init(
+        model: CleanupModel,
+        path: URL,
+        gpuLayers: Int32,
+        contextLength: Int,
+        kvDtype: LlamaKVDtype,
+        prefixCache: LlamaPrefixCache
+    ) throws {
         self.model = model
-        self.session = session
+        self.kvDtype = kvDtype
+        self.contextLength = contextLength
+        self.prefixCache = prefixCache
 
-        let rendered = try session.applyTemplate(
+        var metrics = LoadMetrics()
+        metrics.contextLength = contextLength
+
+        let modelStart = ContinuousClock.now
+        let llamaModel = try LlamaModel(modelPath: path.path, gpuLayers: gpuLayers)
+        metrics.modelLoadSeconds = Self.elapsedSeconds(since: modelStart)
+        self.llamaModel = llamaModel
+
+        let rendered = try llamaModel.applyTemplate(
             CleanupPrompt.prefixMessages + [ChatMessage(role: "user", content: CleanupPrompt.contentMarker)],
             addAssistant: true
         )
         guard let marker = rendered.range(of: CleanupPrompt.contentMarker) else { throw LlamaError.templateFailed }
+        let prefixText = String(rendered[..<marker.lowerBound])
         suffixTemplate = String(rendered[marker.upperBound...]) + model.assistantPrefill
 
-        let prefix = try session.tokenize(String(rendered[..<marker.lowerBound]), addSpecial: true)
-        try session.decode(prefix, at: 0, allLogits: false)
-        prefixLength = prefix.count
+        let prefix = try llamaModel.tokenize(prefixText, addSpecial: true)
+        prefixTokens = prefix
+        metrics.prefixTokenCount = prefix.count
 
-        let calibration = Self.calibrateBatchCosts(session, at: prefix.count, using: prefix)
+        let modelSHA256 = LlamaPrefixCache.resolveModelSHA256(model: model, path: path)
+        let promptHash = Self.currentPromptMessagesHash(for: model)
+        self.promptMessagesHash = promptHash
+        let prefixKey = LlamaPrefixCache.PrefixKey(
+            modelSHA256: modelSHA256,
+            prefixPromptHash: LlamaPrefixCache.sha256Hex(prefixText),
+            kvDtype: kvDtype.rawValue
+        )
+        prefixCacheKey = prefixKey
+
+        let ctxStart = ContinuousClock.now
+        let session = try LlamaSession(model: llamaModel, contextLength: contextLength, kvDtype: kvDtype)
+        metrics.contextInitSeconds = Self.elapsedSeconds(since: ctxStart)
+
+        let prefixStart = ContinuousClock.now
+        if prefixCache.restorePrefix(for: prefixKey, expectedTokens: prefix, into: session) {
+            metrics.prefixCacheHit = true
+        } else {
+            try session.decode(prefix, at: 0, allLogits: false)
+            prefixCache.savePrefix(
+                for: prefixKey, promptMessagesHash: promptHash, tokens: prefix, from: session
+            )
+            metrics.prefixCacheHit = false
+        }
+        metrics.prefixRestoreSeconds = Self.elapsedSeconds(since: prefixStart)
+
+        let calKey = LlamaPrefixCache.CalibrationKey(
+            modelID: model.id,
+            modelSHA256: modelSHA256,
+            gpuName: LlamaPrefixCache.currentGPUName(),
+            gpuLayers: gpuLayers,
+            kvDtype: kvDtype.rawValue
+        )
+        let calStart = ContinuousClock.now
+        let calibration: Calibration
+        if let cached = prefixCache.loadCalibration(for: calKey) {
+            calibration = Calibration(
+                batch8Ratio: cached.batch8Ratio,
+                batch32Ratio: cached.batch32Ratio,
+                maxDraft: cached.maxDraft,
+                expectedSpeedup: cached.expectedSpeedup
+            )
+            metrics.calibrationCacheHit = true
+        } else {
+            calibration = Self.calibrateBatchCosts(session, at: prefix.count, using: prefix)
+            prefixCache.saveCalibration(
+                LlamaPrefixCache.CalibrationRecord(
+                    key: calKey,
+                    batch8Ratio: calibration.batch8Ratio,
+                    batch32Ratio: calibration.batch32Ratio,
+                    maxDraft: calibration.maxDraft,
+                    expectedSpeedup: calibration.expectedSpeedup
+                )
+            )
+            metrics.calibrationCacheHit = false
+        }
+        metrics.calibrationSeconds = Self.elapsedSeconds(since: calStart)
+
+        self.session = session
+        self.loadMetrics = metrics
         batchCostRatio = calibration.batch8Ratio
         prefixVerifyCostRatio = calibration.batch32Ratio
         calibratedMaxDraft = calibration.maxDraft
@@ -176,47 +282,176 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
         )
     }
 
-    /// Loads the model and caches the prompt prefix. Takes a few seconds; call it off the main thread.
-    public static func load(_ model: CleanupModel, path: URL, gpuLayers: Int32? = nil) async throws -> LlamaCleaner {
+    public static let defaultContextLength = 3072
+
+    /// Loads the model and restores (or builds and persists) the prompt prefix KV cache.
+    public static func load(
+        _ model: CleanupModel,
+        path: URL,
+        gpuLayers: Int32? = nil,
+        contextLength: Int = defaultContextLength,
+        kvDtype: LlamaKVDtype = .fromEnvironment(),
+        prefixCache: LlamaPrefixCache = .default
+    ) async throws -> LlamaCleaner {
         let layers = gpuLayers ?? ProcessInfo.processInfo.environment["QUIETYPE_GPU_LAYERS"].flatMap(Int32.init) ?? 999
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(
                     with: Result {
-                        try LlamaCleaner(model: model, session: LlamaSession(modelPath: path.path, gpuLayers: layers))
+                        try LlamaCleaner(
+                            model: model,
+                            path: path,
+                            gpuLayers: layers,
+                            contextLength: contextLength,
+                            kvDtype: kvDtype,
+                            prefixCache: prefixCache
+                        )
                     })
             }
         }
     }
 
-    /// Touches the model with a 1-token decode on key-down if it has been idle, ramping GPU clocks
-    /// and paging mmap'd weights + swapped KV cache back into RAM *while the speaker is talking*
-    /// instead of stalling after key release.
+    /// Stable hash of the fixed cleanup prompt messages and model prefill, computable without
+    /// loading the GGUF so launch-time cache checks stay zero-memory.
+    public static func currentPromptMessagesHash(for model: CleanupModel) -> String {
+        let material =
+            CleanupPrompt.prefixMessages.map { "\($0.role):\($0.content)" }.joined(separator: "\u{1E}")
+            + "\u{1D}" + model.assistantPrefill
+        return LlamaPrefixCache.sha256Hex(material)
+    }
+
+    /// True when both the validated prefix KV cache for the current prompt and the GPU calibration
+    /// cache already exist on disk for `model`, checked without loading the GGUF.
+    public static func hasWarmDiskCache(
+        for model: CleanupModel,
+        path: URL,
+        gpuLayers: Int32? = nil,
+        kvDtype: LlamaKVDtype = .fromEnvironment(),
+        prefixCache: LlamaPrefixCache = .default
+    ) -> Bool {
+        guard prefixCache.isEnabled else { return false }
+        let layers = gpuLayers ?? ProcessInfo.processInfo.environment["QUIETYPE_GPU_LAYERS"].flatMap(Int32.init) ?? 999
+        let modelSHA256 = LlamaPrefixCache.resolveModelSHA256(model: model, path: path)
+        let calKey = LlamaPrefixCache.CalibrationKey(
+            modelID: model.id,
+            modelSHA256: modelSHA256,
+            gpuName: LlamaPrefixCache.currentGPUName(),
+            gpuLayers: layers,
+            kvDtype: kvDtype.rawValue
+        )
+        guard prefixCache.hasCalibration(for: calKey) else { return false }
+        return prefixCache.hasValidPrefix(
+            modelSHA256: modelSHA256,
+            promptMessagesHash: currentPromptMessagesHash(for: model),
+            kvDtype: kvDtype.rawValue
+        )
+    }
+
+    /// Builds the disk KV prefix + calibration caches once if missing, then lets the loaded model
+    /// and context deallocate so the app returns to Deep Idle immediately.
+    @discardableResult
+    public static func warmDiskCacheIfNeeded(
+        _ model: CleanupModel,
+        path: URL,
+        gpuLayers: Int32? = nil,
+        kvDtype: LlamaKVDtype = .fromEnvironment(),
+        prefixCache: LlamaPrefixCache = .default
+    ) async throws -> Bool {
+        guard prefixCache.isEnabled else { return false }
+        if hasWarmDiskCache(for: model, path: path, gpuLayers: gpuLayers, kvDtype: kvDtype, prefixCache: prefixCache) {
+            return false
+        }
+        let cleaner = try await load(
+            model, path: path, gpuLayers: gpuLayers, kvDtype: kvDtype, prefixCache: prefixCache)
+        _ = cleaner.loadMetrics
+        return true
+    }
+
+    // MARK: - Two-Stage Lifecycle (Hot <-> Warm Standby)
+
+    /// Evicts `llama_context` (~466 MB dirty RAM) while keeping `llama_model` loaded.
+    /// Any subsequent inference call or `restoreContext()` transparently recreates the context and
+    /// restores the prefix KV state from disk.
+    public func evictContext() async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                self.session = nil
+                self.cachedSuffix = []
+                self.kvHasGeneratedTokens = false
+                self.warmSession = nil
+                self.state.withLock { $0.residency = .warmStandby }
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Restores `llama_context` and the cached prefix KV state from disk if currently in Warm Standby.
+    /// Returns the restoration duration in seconds (0 if already hot).
+    @discardableResult
+    public func restoreContext() async throws -> Double {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                continuation.resume(
+                    with: Result {
+                        guard self.session == nil else { return 0.0 }
+                        let started = ContinuousClock.now
+                        _ = try self.ensureSessionOnQueue()
+                        return Self.elapsedSeconds(since: started)
+                    })
+            }
+        }
+    }
+
+    /// Ensures `session` exists on `queue`, restoring prefix KV state from disk (or prefilling if
+    /// missing/corrupt). Must only be called on `queue`.
+    private func ensureSessionOnQueue() throws -> LlamaSession {
+        if let session { return session }
+        let newSession = try LlamaSession(model: llamaModel, contextLength: contextLength, kvDtype: kvDtype)
+        if !prefixCache.restorePrefix(for: prefixCacheKey, expectedTokens: prefixTokens, into: newSession) {
+            try newSession.decode(prefixTokens, at: 0, allLogits: false)
+            prefixCache.savePrefix(
+                for: prefixCacheKey, promptMessagesHash: promptMessagesHash, tokens: prefixTokens, from: newSession
+            )
+        }
+        session = newSession
+        cachedSuffix = []
+        kvHasGeneratedTokens = false
+        warmSession = nil
+        lastActivity = ContinuousClock.now
+        state.withLock { $0.residency = .hot }
+        return newSession
+    }
+
+    /// Touches the model with a 1-token decode on key-down if it is already hot and has been idle,
+    /// ramping GPU clocks and paging mmap'd weights + swapped KV cache back into RAM *while the
+    /// speaker is talking* instead of stalling after key release. Does NOT wake from Warm Standby.
     public func warmUp(idleThreshold: Duration = .seconds(10)) {
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, let session = self.session else { return }
             guard ContinuousClock.now - self.lastActivity >= idleThreshold else { return }
-            guard let touch = try? self.session.tokenize(" ", addSpecial: false), let first = touch.first else {
+            guard let touch = try? session.tokenize(" ", addSpecial: false), let first = touch.first else {
                 return
             }
             self.cachedSuffix = []
             self.kvHasGeneratedTokens = false
-            try? self.session.removeTokens(from: self.prefixLength)
-            _ = try? self.session.decode([first], at: self.prefixLength, allLogits: false)
-            try? self.session.removeTokens(from: self.prefixLength)
+            try? session.removeTokens(from: self.prefixLength)
+            _ = try? session.decode([first], at: self.prefixLength, allLogits: false)
+            try? session.removeTokens(from: self.prefixLength)
             self.lastActivity = ContinuousClock.now
         }
     }
 
     /// A generator for longer jobs (meeting notes) on the same model. It has its own context, so
-    /// the cleanup prompt stays cached, and runs on this cleaner's queue, so the two never compute
-    /// at once and a dictation waits at most for one notes request.
+    /// the cleanup prompt stays cached (or stays evicted if in Warm Standby), and runs on this
+    /// cleaner's queue so the two never compute at once.
     public func makeGenerator(contextLength: Int = MeetingNotesPrompt.contextTokens) async throws -> LlamaGenerator {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 continuation.resume(
                     with: Result {
-                        let shared = try LlamaSession(sharingModelOf: self.session, contextLength: contextLength)
+                        let shared = try LlamaSession(
+                            model: self.llamaModel, contextLength: contextLength, kvDtype: self.kvDtype
+                        )
                         return LlamaGenerator(
                             session: shared,
                             queue: self.queue,
@@ -226,6 +461,14 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
                     })
             }
         }
+    }
+
+    public func makeTextGenerator(contextLength: Int = MeetingNotesPrompt.contextTokens) async throws -> TextGenerator {
+        try await makeGenerator(contextLength: contextLength)
+    }
+
+    public func shutdown() async {
+        await evictContext()
     }
 
     // MARK: TextCleaner
@@ -264,13 +507,15 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
             queue.async {
                 continuation.resume(
                     with: Result {
+                        let session = try self.ensureSessionOnQueue()
                         let prefixTokens: [llama_token]
                         if let verifiedPrefixText, !verifiedPrefixText.isEmpty, self.prefixVerifyPaysOff {
-                            prefixTokens = try self.session.tokenize(verifiedPrefixText, addSpecial: false)
+                            prefixTokens = try session.tokenize(verifiedPrefixText, addSpecial: false)
                         } else {
                             prefixTokens = []
                         }
                         let output = try self.run(
+                            session: session,
                             userContent: userContent,
                             speculative: useSpeculative,
                             verifiedPrefix: prefixTokens,
@@ -293,13 +538,16 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
                 continuation.resume(
                     with: Result {
                         guard !self.isWarmStale(sessionID: sessionID, token: token) else { return }
+                        // Warm prefill only runs when a context is already hot; avoid waking from
+                        // Warm Standby purely for a cue-free speech segment.
+                        guard let session = self.session else { return }
                         let openPrefix = CleanupPrompt.userContentPrefix(
                             dictationPrefix: dictation, style: style, vocabulary: vocabulary,
                             removeFillers: removeFillers
                         )
-                        let tokens = try self.session.tokenize(openPrefix, addSpecial: false)
-                        guard self.prefixLength + tokens.count + 64 < self.session.contextLength else { return }
-                        _ = try self.preparePrompt(tokens, needLastLogits: false)
+                        let tokens = try session.tokenize(openPrefix, addSpecial: false)
+                        guard self.prefixLength + tokens.count + 64 < session.contextLength else { return }
+                        _ = try self.preparePrompt(tokens, in: session, needLastLogits: false)
                         self.lastActivity = ContinuousClock.now
                     })
             }
@@ -334,6 +582,7 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
                         guard !self.isWarmStale(sessionID: sessionID, token: token) else {
                             return WarmCleanResult(text: "", completed: false)
                         }
+                        let session = try self.ensureSessionOnQueue()
                         let content = CleanupPrompt.userContent(
                             dictation: dictation, style: style, vocabulary: vocabulary, removeFillers: removeFillers,
                             hints: hints
@@ -344,10 +593,11 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
                         {
                             verifiedPrefix = prior.outputTokens
                             if let verbatimTail, !verbatimTail.isEmpty {
-                                verifiedPrefix += try self.session.tokenize(" " + verbatimTail, addSpecial: false)
+                                verifiedPrefix += try session.tokenize(" " + verbatimTail, addSpecial: false)
                             }
                         }
                         let result = try self.run(
+                            session: session,
                             userContent: content,
                             speculative: useSpeculative,
                             verifiedPrefix: verifiedPrefix,
@@ -395,6 +645,7 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
                             if self.warmSession?.id == sessionID { self.warmSession = nil }
                             self.clearSessionState(sessionID)
                         }
+                        let session = try self.ensureSessionOnQueue()
                         let content = CleanupPrompt.userContent(
                             dictation: dictation, style: style, vocabulary: vocabulary, removeFillers: removeFillers,
                             hints: hints
@@ -404,13 +655,14 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
                             if let prior = self.warmSession, prior.id == sessionID, !prior.outputTokens.isEmpty {
                                 verifiedPrefix = prior.outputTokens
                             } else if let verbatimPrefix, !verbatimPrefix.isEmpty {
-                                verifiedPrefix = try self.session.tokenize(verbatimPrefix, addSpecial: false)
+                                verifiedPrefix = try session.tokenize(verbatimPrefix, addSpecial: false)
                             }
                             if !verifiedPrefix.isEmpty, let verbatimTail, !verbatimTail.isEmpty {
-                                verifiedPrefix += try self.session.tokenize(" " + verbatimTail, addSpecial: false)
+                                verifiedPrefix += try session.tokenize(" " + verbatimTail, addSpecial: false)
                             }
                         }
                         let output = try self.run(
+                            session: session,
                             userContent: content,
                             speculative: useSpeculative,
                             verifiedPrefix: verifiedPrefix,
@@ -458,7 +710,9 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
 
     /// Reuses the longest common token prefix already sitting in the KV cache after `prefixLength`,
     /// trims any diverged or previously generated tail, and decodes only the new tokens.
-    private func preparePrompt(_ tokens: [llama_token], needLastLogits: Bool) throws -> Int {
+    private func preparePrompt(
+        _ tokens: [llama_token], in session: LlamaSession, needLastLogits: Bool
+    ) throws -> Int {
         var lcp = 0
         let limit = min(cachedSuffix.count, tokens.count)
         while lcp < limit, cachedSuffix[lcp] == tokens[lcp] { lcp += 1 }
@@ -489,6 +743,7 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
     }
 
     private func run(
+        session: LlamaSession,
         userContent: String,
         speculative: Bool,
         verifiedPrefix: [llama_token],
@@ -503,7 +758,7 @@ public final class LlamaCleaner: StreamingTextCleaner, @unchecked Sendable {
         }
 
         let prefillStart = ContinuousClock.now
-        let reused = try preparePrompt(suffix, needLastLogits: true)
+        let reused = try preparePrompt(suffix, in: session, needLastLogits: true)
         let first = try session.argmax(at: -1)
         stats.reusedPromptTokens = reused
         stats.prefillSeconds = Self.elapsedSeconds(since: prefillStart)

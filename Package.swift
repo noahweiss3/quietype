@@ -24,6 +24,7 @@ dependencies.append(
 
 products += [
     .executable(name: "Quietype", targets: ["Quietype"]),
+    .executable(name: "quietype-llm", targets: ["quietype-llm"]),
     .executable(name: "quietype-bench", targets: ["quietype-bench"]),
 ]
 
@@ -43,6 +44,7 @@ targets += [
         ]
     ),
     .executableTarget(name: "Quietype", dependencies: ["QuietypeCore", "QuietypeKit"]),
+    .executableTarget(name: "quietype-llm", dependencies: ["QuietypeCore", "QuietypeKit"]),
     .executableTarget(name: "quietype-bench", dependencies: ["QuietypeCore", "QuietypeKit"]),
     .testTarget(name: "QuietypeKitTests", dependencies: ["QuietypeKit"]),
 ]

@@ -1,4 +1,5 @@
 import Accelerate
+import Darwin
 import Foundation
 import QuietypeCore
 import llama
@@ -40,26 +41,34 @@ private let backendInit: Void = {
     }
 }()
 
-/// One llama.cpp model and context. Not thread-safe: `LlamaCleaner` and `LlamaGenerator` only
-/// use it on their shared serial queue.
-final class LlamaSession {
-    let model: OpaquePointer
-    let context: OpaquePointer
-    let vocab: OpaquePointer
-    let contextLength: Int
-    private var batch: llama_batch
-    /// Logical batch size (llama.cpp splits into `ubatchCapacity` chunks internally).
-    private let batchCapacity: Int32 = 1024
-    private let ubatchCapacity: Int32 = 512
-    /// Maximum number of simultaneous logit rows requested in one verification batch.
-    /// Pre-sized so `output_reserve` never reallocates mid-decode (33 × 608 KB ≈ 20 MB, matching
-    /// M2 Metal's 32-row GEMM tile while keeping dirty RAM lean on 16 GB Macs).
-    static let maxLogitBatch: Int = 33
-    private let vocabSize: Int
-    /// Set when this session borrows another session's weights; keeps them alive.
-    private let modelOwner: LlamaSession?
+/// KV cache storage precision. F16 is the default on Apple Silicon Metal because Q8_0 KV
+/// dequantization slows batched Flash Attention (`fa_q8_0`) by ~2-3x.
+public enum LlamaKVDtype: String, Sendable {
+    case f16
+    case q8_0
 
-    convenience init(modelPath: String, contextLength: Int = 3072, gpuLayers: Int32 = 999) throws {
+    public static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> LlamaKVDtype {
+        env["QUIETYPE_KV_Q8"] != nil ? .q8_0 : .f16
+    }
+
+    var ggmlType: ggml_type {
+        switch self {
+        case .f16: return GGML_TYPE_F16
+        case .q8_0: return GGML_TYPE_Q8_0
+        }
+    }
+}
+
+/// Loaded llama.cpp model weights (mmap'd) and vocabulary. Kept alive separately from
+/// `LlamaSession` so Warm Standby can evict the ~466 MB `llama_context` while keeping the model
+/// loaded for fast restoration.
+final class LlamaModel {
+    let pointer: OpaquePointer
+    let vocab: OpaquePointer
+    let vocabSize: Int
+    let gpuLayers: Int32
+
+    init(modelPath: String, gpuLayers: Int32 = 999) throws {
         _ = backendInit
 
         var modelParams = llama_model_default_params()
@@ -67,65 +76,16 @@ final class LlamaSession {
         guard let model = llama_model_load_from_file(modelPath, modelParams) else {
             throw LlamaError.modelLoadFailed(modelPath)
         }
-        try self.init(model: model, modelOwner: nil, contextLength: contextLength)
-    }
-
-    /// A second context on the same weights, so another job (meeting notes) gets its own KV cache
-    /// without loading the model twice or evicting this session's cached prompt.
-    convenience init(sharingModelOf owner: LlamaSession, contextLength: Int) throws {
-        try self.init(model: owner.model, modelOwner: owner, contextLength: contextLength)
-    }
-
-    private init(model: OpaquePointer, modelOwner: LlamaSession?, contextLength: Int) throws {
-        var contextParams = llama_context_default_params()
-        contextParams.n_ctx = UInt32(contextLength)
-        contextParams.n_batch = UInt32(batchCapacity)
-        contextParams.n_ubatch = UInt32(ubatchCapacity)
-        contextParams.n_outputs_max = UInt32(Self.maxLogitBatch)
-        contextParams.n_outputs_max_per_seq = UInt32(Self.maxLogitBatch)
-        // Explicit Flash Attention speeds up prefill and batched verification on Metal. Keep F16
-        // KV cache by default: on Apple M2 Metal, Q8_0 KV dequantization slows batched attention
-        // (`fa_q8_0`) by ~2-3x. Allow opting into Q8_0 via env for experiments.
-        contextParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
-        if ProcessInfo.processInfo.environment["QUIETYPE_KV_Q8"] != nil {
-            contextParams.type_k = GGML_TYPE_Q8_0
-            contextParams.type_v = GGML_TYPE_Q8_0
-        }
-        let threads = Self.performanceCoreCount()
-        contextParams.n_threads = threads
-        contextParams.n_threads_batch = threads
-        contextParams.no_perf = true
-        guard let context = llama_init_from_model(model, contextParams) else {
-            if modelOwner == nil { llama_model_free(model) }
-            throw LlamaError.contextFailed
-        }
-
-        self.model = model
-        self.modelOwner = modelOwner
-        self.context = context
-        self.contextLength = contextLength
+        self.pointer = model
+        self.gpuLayers = gpuLayers
         vocab = llama_model_get_vocab(model)
         vocabSize = Int(llama_vocab_n_tokens(vocab))
-        batch = llama_batch_init(batchCapacity, 0, 1)
-    }
-
-    /// Uses Apple Silicon performance cores so CPU ops don't spill onto slow efficiency cores.
-    private static func performanceCoreCount() -> Int32 {
-        var perfCores: Int32 = 0
-        var size = MemoryLayout<Int32>.size
-        if sysctlbyname("hw.perflevel0.physicalcpu", &perfCores, &size, nil, 0) == 0, perfCores > 0 {
-            return min(8, max(2, perfCores))
-        }
-        return Int32(max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 2)))
     }
 
     deinit {
-        llama_batch_free(batch)
-        llama_free(context)
-        if modelOwner == nil { llama_model_free(model) }
+        llama_model_free(pointer)
+        malloc_zone_pressure_relief(nil, 0)
     }
-
-    // MARK: Text
 
     func tokenize(_ text: String, addSpecial: Bool) throws -> [llama_token] {
         let byteCount = Int32(text.utf8.count)
@@ -155,7 +115,7 @@ final class LlamaSession {
 
     /// Renders messages with the model's chat template (falls back to ChatML).
     func applyTemplate(_ messages: [ChatMessage], addAssistant: Bool) throws -> String {
-        let template = llama_model_chat_template(model, nil)
+        let template = llama_model_chat_template(pointer, nil)
         let roles = messages.map { strdup($0.role) }
         let contents = messages.map { strdup($0.content) }
         defer {
@@ -178,6 +138,105 @@ final class LlamaSession {
             capacity = Int(written) + 1
         }
         throw LlamaError.templateFailed
+    }
+
+    func isEndOfGeneration(_ token: llama_token) -> Bool {
+        llama_vocab_is_eog(vocab, token)
+    }
+}
+
+/// One llama.cpp evaluation context bound to a `LlamaModel`. Not thread-safe: `LlamaCleaner` and
+/// `LlamaGenerator` only use it on their shared serial queue.
+final class LlamaSession {
+    let modelRef: LlamaModel
+    let context: OpaquePointer
+    let contextLength: Int
+    let kvDtype: LlamaKVDtype
+    private var batch: llama_batch
+    /// Logical batch size (llama.cpp splits into `ubatchCapacity` chunks internally).
+    private let batchCapacity: Int32 = 1024
+    private let ubatchCapacity: Int32 = 512
+    /// Maximum number of simultaneous logit rows requested in one verification batch.
+    /// Pre-sized so `output_reserve` never reallocates mid-decode (33 × 608 KB ≈ 20 MB, matching
+    /// M2 Metal's 32-row GEMM tile while keeping dirty RAM lean on 16 GB Macs).
+    static let maxLogitBatch: Int = 33
+    static let defaultCleanupContextLength: Int = 3072
+
+    convenience init(
+        modelPath: String,
+        contextLength: Int = defaultCleanupContextLength,
+        gpuLayers: Int32 = 999,
+        kvDtype: LlamaKVDtype = .fromEnvironment()
+    ) throws {
+        let model = try LlamaModel(modelPath: modelPath, gpuLayers: gpuLayers)
+        try self.init(model: model, contextLength: contextLength, kvDtype: kvDtype)
+    }
+
+    /// A second context on the same weights, so another job (meeting notes) gets its own KV cache
+    /// without loading the model twice or evicting the cleanup session's cached prompt.
+    convenience init(sharingModelOf owner: LlamaSession, contextLength: Int) throws {
+        try self.init(model: owner.modelRef, contextLength: contextLength, kvDtype: owner.kvDtype)
+    }
+
+    init(
+        model: LlamaModel,
+        contextLength: Int = defaultCleanupContextLength,
+        kvDtype: LlamaKVDtype = .fromEnvironment()
+    ) throws {
+        var contextParams = llama_context_default_params()
+        contextParams.n_ctx = UInt32(contextLength)
+        contextParams.n_batch = UInt32(batchCapacity)
+        contextParams.n_ubatch = UInt32(ubatchCapacity)
+        contextParams.n_outputs_max = UInt32(Self.maxLogitBatch)
+        contextParams.n_outputs_max_per_seq = UInt32(Self.maxLogitBatch)
+        contextParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+        if kvDtype == .q8_0 {
+            contextParams.type_k = kvDtype.ggmlType
+            contextParams.type_v = kvDtype.ggmlType
+        }
+        let threads = Self.performanceCoreCount()
+        contextParams.n_threads = threads
+        contextParams.n_threads_batch = threads
+        contextParams.no_perf = true
+        guard let context = llama_init_from_model(model.pointer, contextParams) else {
+            throw LlamaError.contextFailed
+        }
+
+        self.modelRef = model
+        self.context = context
+        self.contextLength = contextLength
+        self.kvDtype = kvDtype
+        batch = llama_batch_init(batchCapacity, 0, 1)
+    }
+
+    /// Uses Apple Silicon performance cores so CPU ops don't spill onto slow efficiency cores.
+    private static func performanceCoreCount() -> Int32 {
+        var perfCores: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &perfCores, &size, nil, 0) == 0, perfCores > 0 {
+            return min(8, max(2, perfCores))
+        }
+        return Int32(max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 2)))
+    }
+
+    deinit {
+        llama_batch_free(batch)
+        llama_free(context)
+        malloc_zone_pressure_relief(nil, 0)
+    }
+
+    // MARK: Text
+
+    func tokenize(_ text: String, addSpecial: Bool) throws -> [llama_token] {
+        try modelRef.tokenize(text, addSpecial: addSpecial)
+    }
+
+    func detokenize(_ tokens: [llama_token]) -> String {
+        modelRef.detokenize(tokens)
+    }
+
+    func applyTemplate(_ messages: [ChatMessage], addAssistant: Bool) throws -> String {
+        try modelRef.applyTemplate(messages, addAssistant: addAssistant)
     }
 
     // MARK: Evaluation
@@ -218,7 +277,7 @@ final class LlamaSession {
         }
         var maxValue: Float = 0
         var maxIndex: vDSP_Length = 0
-        vDSP_maxvi(logits, 1, &maxValue, &maxIndex, vDSP_Length(vocabSize))
+        vDSP_maxvi(logits, 1, &maxValue, &maxIndex, vDSP_Length(modelRef.vocabSize))
         return llama_token(maxIndex)
     }
 
@@ -228,8 +287,39 @@ final class LlamaSession {
         }
     }
 
+    func clearMemory() {
+        llama_memory_clear(llama_get_memory(context), false)
+    }
+
     func isEndOfGeneration(_ token: llama_token) -> Bool {
-        llama_vocab_is_eog(vocab, token)
+        modelRef.isEndOfGeneration(token)
+    }
+
+    // MARK: Sequence KV State Serialization
+
+    /// Saves sequence 0's KV state and associated tokens to `url`. Returns bytes written, or 0 on failure.
+    func saveSequenceState(to url: URL, tokens: [llama_token]) -> Int {
+        tokens.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return 0 }
+            return Int(llama_state_seq_save_file(context, url.path, 0, base, buffer.count))
+        }
+    }
+
+    /// Restores sequence 0's KV state from `url` and returns the stored tokens on success.
+    func loadSequenceState(from url: URL, expectedTokenCount: Int) -> [llama_token]? {
+        guard expectedTokenCount > 0 else { return nil }
+        var loaded = [llama_token](repeating: 0, count: expectedTokenCount)
+        var actualCount: Int = 0
+        let bytesRead = loaded.withUnsafeMutableBufferPointer { buffer -> Int in
+            guard let base = buffer.baseAddress else { return 0 }
+            return Int(
+                llama_state_seq_load_file(
+                    context, url.path, 0, base, buffer.count, &actualCount
+                )
+            )
+        }
+        guard bytesRead > 0, actualCount == expectedTokenCount else { return nil }
+        return loaded
     }
 }
 

@@ -65,4 +65,86 @@ final class LlamaCleanerTests: XCTestCase {
             XCTAssertGreaterThan(cleaner.lastStats.decode.verifiedPrefixTokens, 0)
         }
     }
+
+    func testDiskKVCacheSaveRestoreAndCorruptFallbackMaintainExactParity() async throws {
+        guard let path = ProcessInfo.processInfo.environment["QUIETYPE_TEST_MODEL"] else {
+            throw XCTSkip("set QUIETYPE_TEST_MODEL to a GGUF model to run")
+        }
+        let id = ProcessInfo.processInfo.environment["QUIETYPE_TEST_MODEL_ID"] ?? CleanupModel.qwen3_4B.id
+        let model = CleanupModel.with(id: id) ?? .qwen3_4B
+        let modelURL = URL(fileURLWithPath: path)
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "quietype-kv-parity-\(UUID())", isDirectory: true
+        )
+        addTeardownBlock { try? FileManager.default.removeItem(at: cacheDir) }
+        let cache = LlamaPrefixCache(directory: cacheDir, isEnabled: true)
+
+        let prompt =
+            "So the plan is, no wait, the new plan is to ship the beta on Thursday and collect feedback from the first ten customers."
+
+        // 1. Cold load: prefills prefix and saves KV state + calibration to disk.
+        let cold = try await LlamaCleaner.load(model, path: modelURL, prefixCache: cache)
+        XCTAssertFalse(cold.loadMetrics.prefixCacheHit)
+        XCTAssertFalse(cold.loadMetrics.calibrationCacheHit)
+        let coldOutput = try await cold.clean(prompt, style: .standard, vocabulary: [])
+
+        // 2. Cached load: restores KV state + calibration from disk and produces identical output.
+        let cached = try await LlamaCleaner.load(model, path: modelURL, prefixCache: cache)
+        XCTAssertTrue(cached.loadMetrics.prefixCacheHit)
+        XCTAssertTrue(cached.loadMetrics.calibrationCacheHit)
+        let cachedOutput = try await cached.clean(prompt, style: .standard, vocabulary: [])
+        XCTAssertEqual(cachedOutput, coldOutput)
+
+        // 3. Warm Standby evict + restore maintains exact parity.
+        await cached.evictContext()
+        XCTAssertEqual(cached.residency, .warmStandby)
+        _ = try await cached.restoreContext()
+        XCTAssertEqual(cached.residency, .hot)
+        let restoredOutput = try await cached.clean(prompt, style: .standard, vocabulary: [])
+        XCTAssertEqual(restoredOutput, coldOutput)
+
+        // 4. Corrupt the on-disk state file: load must recover gracefully and match output.
+        let entries = try FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil)
+        let stateFile = try XCTUnwrap(entries.first { $0.pathExtension == "llama-state" })
+        try Data("corrupted-bytes".utf8).write(to: stateFile)
+
+        let recovered = try await LlamaCleaner.load(model, path: modelURL, prefixCache: cache)
+        XCTAssertFalse(recovered.loadMetrics.prefixCacheHit)
+        let recoveredOutput = try await recovered.clean(prompt, style: .standard, vocabulary: [])
+        XCTAssertEqual(recoveredOutput, coldOutput)
+    }
+
+    func testWorkerClientParityAndTwoStageLifecycle() async throws {
+        guard let path = ProcessInfo.processInfo.environment["QUIETYPE_TEST_MODEL"] else {
+            throw XCTSkip("set QUIETYPE_TEST_MODEL to a GGUF model to run")
+        }
+        guard let workerURL = LlamaCleanupRuntime.workerExecutableURL() else {
+            throw XCTSkip("build quietype-llm (or set QUIETYPE_LLM_WORKER) to run worker integration test")
+        }
+        let id = ProcessInfo.processInfo.environment["QUIETYPE_TEST_MODEL_ID"] ?? CleanupModel.qwen3_4B.id
+        let model = CleanupModel.with(id: id) ?? .qwen3_4B
+        let modelURL = URL(fileURLWithPath: path)
+
+        let worker = try await LlamaWorkerClient.launch(workerURL: workerURL, model: model, path: modelURL)
+        defer { Task { await worker.shutdown() } }
+
+        let prompt = "Let's meet at 2, no wait, 3 PM tomorrow."
+        let first = try await worker.clean(prompt, style: .standard, vocabulary: [], removeFillers: true)
+        XCTAssertTrue(first.contains("3"), first)
+        XCTAssertFalse(first.lowercased().contains("no wait"), first)
+
+        await worker.evictContext()
+        XCTAssertEqual(worker.residency, .warmStandby)
+        _ = try await worker.restoreContext()
+        XCTAssertEqual(worker.residency, .hot)
+
+        let second = try await worker.clean(prompt, style: .standard, vocabulary: [], removeFillers: true)
+        XCTAssertEqual(second, first)
+
+        let inProcess = try await LlamaCleaner.load(model, path: modelURL)
+        let reference = try await inProcess.clean(prompt, style: .standard, vocabulary: [], removeFillers: true)
+        XCTAssertEqual(first, reference)
+
+        await worker.shutdown()
+    }
 }

@@ -1,4 +1,4 @@
-public struct DictionaryHint: Equatable, Sendable {
+public struct DictionaryHint: Codable, Equatable, Sendable {
     public var heard: String
     public var term: String
 
