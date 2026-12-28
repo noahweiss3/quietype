@@ -893,4 +893,96 @@ final class LiveDictationSessionTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Cue-driven lazy LLM wake-up
+
+    func testCueDrivenWakeupDoesNotFireOnCleanSmartDictationWhenCleanerIsNil() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            var count: Int { lock.withLock { _count } }
+            func increment() { lock.withLock { _count += 1 } }
+        }
+        let wakeups = Counter()
+        let session = LiveDictationSession(
+            cleaner: nil,
+            context: DictationContext(mode: .smart, appendTrailingSpace: false),
+            onNeedsLLM: { wakeups.increment() }
+        )
+
+        session.enqueue(LiveTranscription.Segment(index: 0, text: "The weather is sunny today."))
+        session.enqueue(LiveTranscription.Segment(index: 1, text: "Let's walk to the park."))
+        await session.waitUntilIdle()
+
+        let result = await session.finish(finalRaw: "The weather is sunny today. Let's walk to the park.")
+        XCTAssertEqual(result.path, .rules)
+        XCTAssertEqual(wakeups.count, 0)
+    }
+
+    func testCueDrivenWakeupFiresOnceOnCueWhenCleanerIsNil() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            var count: Int { lock.withLock { _count } }
+            func increment() { lock.withLock { _count += 1 } }
+        }
+        let wakeups = Counter()
+        let session = LiveDictationSession(
+            cleaner: nil,
+            context: DictationContext(mode: .smart, appendTrailingSpace: false),
+            onNeedsLLM: { wakeups.increment() }
+        )
+
+        session.enqueue(LiveTranscription.Segment(index: 0, text: "The weather is sunny today."))
+        await session.waitUntilIdle()
+        XCTAssertEqual(wakeups.count, 0)
+
+        session.enqueue(LiveTranscription.Segment(index: 1, text: "Meet at 2, no wait, 3 PM."))
+        await session.waitUntilIdle()
+        XCTAssertEqual(wakeups.count, 1)
+
+        // Subsequent cued segments don't double-fire the wake callback.
+        session.enqueue(LiveTranscription.Segment(index: 2, text: "Actually make that 4 PM."))
+        await session.waitUntilIdle()
+        XCTAssertEqual(wakeups.count, 1)
+    }
+
+    func testCueDrivenWakeupFiresOnDictionaryHintWhenCleanerIsNil() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            var count: Int { lock.withLock { _count } }
+            func increment() { lock.withLock { _count += 1 } }
+        }
+        let wakeups = Counter()
+        let context = DictationContext(
+            mode: .smart,
+            dictionary: PersonalDictionary(terms: ["Kubernetes"]),
+            appendTrailingSpace: false
+        )
+        let session = LiveDictationSession(
+            cleaner: nil,
+            context: context,
+            onNeedsLLM: { wakeups.increment() }
+        )
+
+        session.enqueue(LiveTranscription.Segment(index: 0, text: "Deploy the service to Cooper netties."))
+        await session.waitUntilIdle()
+        XCTAssertEqual(wakeups.count, 1)
+    }
+
+    func testDictationProcessorNeedsLLMMatchesModesAndCues() {
+        let smart = DictationContext(mode: .smart, dictionary: PersonalDictionary(terms: ["Kubernetes"]))
+        XCTAssertFalse(DictationProcessor.needsLLM("The sky is clear today.", context: smart))
+        XCTAssertTrue(DictationProcessor.needsLLM("Meet at 2, no wait, 3 PM.", context: smart))
+        XCTAssertTrue(DictationProcessor.needsLLM("Deploy to Cooper netties.", context: smart))
+        XCTAssertFalse(DictationProcessor.needsLLM("   ", context: smart))
+
+        let always = DictationContext(mode: .always)
+        XCTAssertTrue(DictationProcessor.needsLLM("The sky is clear today.", context: always))
+        XCTAssertFalse(DictationProcessor.needsLLM("", context: always))
+
+        let rulesOnly = DictationContext(mode: .rulesOnly)
+        XCTAssertFalse(DictationProcessor.needsLLM("Meet at 2, no wait, 3 PM.", context: rulesOnly))
+    }
 }

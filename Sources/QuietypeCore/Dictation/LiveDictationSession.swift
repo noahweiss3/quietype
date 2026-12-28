@@ -108,6 +108,7 @@ public actor LiveDictationSession {
     private let cleaner: TextCleaner?
     private let context: DictationContext
     private let warmCleanMinNewWords: Int
+    private let onNeedsLLM: (@Sendable () -> Void)?
     private let queue: SegmentQueue
     private let consumer: ConsumerHandle
 
@@ -116,6 +117,7 @@ public actor LiveDictationSession {
     private var lastPrefilled: WarmKey?
     private var lastCompleted: CompletedWarm?
     private var didWarmClean = false
+    private var didNotifyNeedsLLM = false
     private var lastWarmCleanWordCount = 0
     private var finished = false
     private var cancelled = false
@@ -124,18 +126,20 @@ public actor LiveDictationSession {
         id: UUID = UUID(),
         cleaner: TextCleaner?,
         context: DictationContext,
-        warmCleanMinNewWords: Int = 25
+        warmCleanMinNewWords: Int = 25,
+        onNeedsLLM: (@Sendable () -> Void)? = nil
     ) {
         self.id = id
         self.cleaner = cleaner
         self.context = context
         self.warmCleanMinNewWords = max(0, warmCleanMinNewWords)
+        self.onNeedsLLM = onNeedsLLM
         let queue = SegmentQueue()
         let consumer = ConsumerHandle()
         self.queue = queue
         self.consumer = consumer
 
-        if context.mode != .rulesOnly, cleaner is StreamingTextCleaner {
+        if context.mode != .rulesOnly, cleaner is StreamingTextCleaner || onNeedsLLM != nil {
             let task = Task { [weak self] in
                 defer { queue.markConsumerStopped() }
                 for await _ in queue.signals {
@@ -270,7 +274,9 @@ public actor LiveDictationSession {
             }
         }
         guard !segments.isEmpty else { return }
-        guard context.mode != .rulesOnly, let streaming = cleaner as? StreamingTextCleaner else { return }
+        guard context.mode != .rulesOnly else { return }
+        let streaming = cleaner as? StreamingTextCleaner
+        guard streaming != nil || onNeedsLLM != nil else { return }
 
         let accumulatedRaw = LiveTranscription.joinSegments(segments)
         let rules = Rules.apply(accumulatedRaw, removeFillers: context.removeFillers)
@@ -296,9 +302,15 @@ public actor LiveDictationSession {
             didWarmClean = false
             lastWarmCleanWordCount = 0
             lastCueFreePrefix = rules.text
-            await runWarmPrefill(streaming, key: key)
+            if let streaming { await runWarmPrefill(streaming, key: key) }
             return
         }
+
+        if !didNotifyNeedsLLM {
+            didNotifyNeedsLLM = true
+            onNeedsLLM?()
+        }
+        guard let streaming else { return }
 
         if let completed = lastCompleted, completed.key == key { return }
 

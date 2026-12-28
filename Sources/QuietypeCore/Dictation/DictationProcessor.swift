@@ -136,6 +136,16 @@ public struct DictationProcessor: Sendable {
         mode == .always || (mode == .smart && (rules.needsLLM || !hints.isEmpty))
     }
 
+    /// True when `raw` will require the cleanup LLM under `context` (always in `.always` mode for
+    /// non-empty text, or when a cleanup cue / dictionary hint is present in `.smart` mode).
+    public static func needsLLM(_ raw: String, context: DictationContext) -> Bool {
+        guard context.mode != .rulesOnly else { return false }
+        let rules = Rules.apply(raw, removeFillers: context.removeFillers)
+        guard !rules.text.isEmpty else { return false }
+        let hints = DictionaryHints.find(in: rules.text, terms: context.dictionary.terms)
+        return shouldClean(rules, mode: context.mode, hints: hints)
+    }
+
     static func postProcess(
         raw: String,
         rulesText: String,

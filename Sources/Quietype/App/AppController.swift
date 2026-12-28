@@ -42,7 +42,9 @@ final class AppController: ObservableObject {
     // The dictation in progress.
     private var live: LiveTranscription?
     private var session: LiveDictationSession?
-    private var sessionHadCleaner = false
+    private var sessionCleanerID: ObjectIdentifier?
+    private var dictationActivityToken: UUID?
+    private var permissionTimer: Timer?
     private var feeder: Task<Void, Never>?
     private var targetBundleID: String?
     private var recordingStarted = Date()
@@ -64,7 +66,10 @@ final class AppController: ObservableObject {
         let meeting = MeetingController(transcriber: transcriber)
         self.meeting = meeting
         cleanup = CleanupModelLoader(
-            settings: settings, isMeetingActive: { [weak meeting] in meeting?.isActive ?? false })
+            settings: settings,
+            isMeetingActive: { [weak meeting] in meeting?.isActive ?? false },
+            releaseASRCaches: { [weak transcriber] in await transcriber?.releaseTemporaryCaches() }
+        )
         hotkey = HotkeyMonitor(
             key: settings.dictationKey, holdToTalkEnabled: settings.holdToTalkEnabled,
             doubleTapEnabled: settings.doubleTapEnabled)
@@ -121,7 +126,7 @@ final class AppController: ObservableObject {
             }
             lipSampleRecorder.requestAccessIfNeeded()
             await loadSpeechModel()
-            await cleanup.loadIfNeeded()
+            cleanup.prepareAtLaunch()
         }
     }
 
@@ -165,7 +170,8 @@ final class AppController: ObservableObject {
     }
 
     /// Re-reads both permissions. System Settings changes them without telling the app, so this
-    /// runs on a timer, when the app becomes active and when the menu opens.
+    /// runs when the app becomes active, when the menu opens, and on a 2s timer only while a
+    /// permission is still missing (zero idle timer wakeups once both are granted).
     func refreshPermissions() {
         let accessibility = Permissions.accessibilityGranted
         if accessibility != accessibilityGranted {
@@ -176,15 +182,28 @@ final class AppController: ObservableObject {
         }
         let microphone = Permissions.microphoneGranted
         if microphone != microphoneGranted { microphoneGranted = microphone }
+        updatePermissionTimer()
     }
 
     private func watchPermissions() {
+        updatePermissionTimer()
+    }
+
+    private func updatePermissionTimer() {
+        let allGranted = accessibilityGranted && microphoneGranted
+        if allGranted {
+            permissionTimer?.invalidate()
+            permissionTimer = nil
+            return
+        }
+        guard permissionTimer == nil else { return }
         // Scheduled on the main run loop, so it fires on the main thread.
         let timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
             guard let self else { return timer.invalidate() }
             MainActor.assumeIsolated { self.refreshPermissions() }
         }
         timer.tolerance = 1
+        permissionTimer = timer
     }
 
     // MARK: Dictation
@@ -240,9 +259,21 @@ final class AppController: ObservableObject {
 
         targetBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let context = dictationContext(forBundleID: targetBundleID)
+        let activityToken = cleanup.beginActivity()
         let activeCleaner: TextCleaner? = settings.cleanupMode == .rulesOnly ? nil : cleanup.cleaner
-        if settings.cleanupMode != .rulesOnly { cleanup.cleaner?.warmUp() }
-        let session = LiveDictationSession(cleaner: activeCleaner, context: context)
+        cleanup.prepareForRecording(mode: settings.cleanupMode)
+        let cleanupLoader = cleanup
+        let onNeedsLLM: (@Sendable () -> Void)? =
+            settings.cleanupMode == .rulesOnly
+            ? nil
+            : { @Sendable [weak cleanupLoader] in
+                Task { @MainActor in cleanupLoader?.triggerCueWakeup() }
+            }
+        let session = LiveDictationSession(
+            cleaner: activeCleaner,
+            context: context,
+            onNeedsLLM: onNeedsLLM
+        )
         let live = LiveTranscription(transcriber: transcriber, segmenter: .dictation) { segment in
             session.enqueue(segment)
         }
@@ -252,6 +283,7 @@ final class AppController: ObservableObject {
                 for await chunk in stream { await live.append(chunk) }
             }
         } catch {
+            cleanup.endActivity(activityToken)
             Task { await session.cancel() }
             hotkey.reset()
             return hud.flash("Mic error: \(error.localizedDescription)")
@@ -259,7 +291,8 @@ final class AppController: ObservableObject {
         lipSampleRecorder.start()
         self.live = live
         self.session = session
-        self.sessionHadCleaner = activeCleaner != nil
+        self.sessionCleanerID = activeCleaner.map { ObjectIdentifier($0 as AnyObject) }
+        self.dictationActivityToken = activityToken
         recordingStarted = Date()
         isRecording = true
         hud.model.levels = hud.model.levels.map { _ in 0 }
@@ -278,7 +311,11 @@ final class AppController: ObservableObject {
         if let session { Task { await session.cancel() } }
         live = nil
         session = nil
-        sessionHadCleaner = false
+        sessionCleanerID = nil
+        if let token = dictationActivityToken {
+            dictationActivityToken = nil
+            cleanup.endActivity(token)
+        }
         isRecording = false
         hud.model.recordingStarted = nil
         hud.show(.hidden)
@@ -288,18 +325,21 @@ final class AppController: ObservableObject {
         guard isRecording, let live, let feeder else { return }
         let released = Date()
         let session = self.session
-        let hadCleaner = self.sessionHadCleaner
+        let sessionCleanerID = self.sessionCleanerID
+        let activityToken = self.dictationActivityToken
         recorder.stop()
         lipSampleRecorder.stop()
         isRecording = false
         hud.model.recordingStarted = nil
         self.live = nil
         self.session = nil
-        self.sessionHadCleaner = false
+        self.sessionCleanerID = nil
+        self.dictationActivityToken = nil
         self.feeder = nil
         if settings.playSounds { NSSound(named: "Pop")?.play() }
 
         guard released.timeIntervalSince(recordingStarted) > 0.25 else {
+            if let activityToken { cleanup.endActivity(activityToken) }
             lipSampleRecorder.cancel()
             feeder.cancel()
             Task {
@@ -312,11 +352,11 @@ final class AppController: ObservableObject {
 
         let bundleID = targetBundleID
         let context = dictationContext(forBundleID: bundleID)
-        let currentCleaner: TextCleaner? = settings.cleanupMode == .rulesOnly ? nil : cleanup.cleaner
 
         dictationTask = Task {
             defer {
                 dictationTask = nil
+                if let activityToken { cleanup.endActivity(activityToken) }
                 lipSampleRecorder.cancel() // a clip that never reached finish
                 lipSampleRecorder.requestAccessIfNeeded(after: .seconds(1)) // after the paste lands
             }
@@ -330,9 +370,14 @@ final class AppController: ObservableObject {
                     return hud.show(.hidden)
                 }
 
+                let needsLLM = DictationProcessor.needsLLM(transcript.text, context: context)
+                let currentCleaner: TextCleaner? =
+                    needsLLM ? await cleanup.ensureCleanerForDictation() : nil
+                let currentCleanerID = currentCleaner.map { ObjectIdentifier($0 as AnyObject) }
+
                 hud.show(.cleaningUp)
                 let processed: ProcessedDictation
-                if let session, hadCleaner || currentCleaner == nil {
+                if let session, currentCleaner == nil || sessionCleanerID == currentCleanerID {
                     processed = await session.finish(finalRaw: transcript.text, context: context)
                 } else {
                     await session?.cancel()

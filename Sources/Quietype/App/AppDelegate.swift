@@ -130,7 +130,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     self?.showMeeting()
                     Task { await self?.controller.meeting.start() }
                 })
-            if meetingWindow != nil { menu.addItem(item("Show Meeting Notes…") { [weak self] in self?.showMeeting() }) }
+            if meetingWindow != nil || controller.meeting.state == .finished {
+                menu.addItem(item("Show Meeting Notes…") { [weak self] in self?.showMeeting() })
+            }
         }
         menu.addItem(.separator())
         menu.addItem(item("Settings…", key: ",") { [weak self] in self?.showSettings() })
@@ -148,6 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             )
             window.title = "Quietype"
             window.isReleasedWhenClosed = false
+            window.delegate = self
             window.contentView = NSHostingView(
                 rootView: SettingsView(
                     settings: settings, controller: controller, suggestions: controller.suggestions,
@@ -177,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 window.styleMask = [.titled, .closable]
                 window.title = "Review Suggested Words"
                 window.isReleasedWhenClosed = false
+                window.delegate = self
                 reviewWindow = window
             }
             reviewWindow?.center()
@@ -212,11 +216,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         lipSampleWindow?.makeKeyAndOrderFront(nil)
     }
 
-    /// Closing the session window turns the camera off.
+    /// Releases closed windows and their SwiftUI hosting hierarchies so idle memory doesn't retain
+    /// off-screen backing stores; also turns the camera off when the lip-sample window closes.
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === lipSampleWindow else { return }
-        lipSampleSession?.end()
-        lipSampleSession = nil
+        guard let window = notification.object as? NSWindow else { return }
+        if window === lipSampleWindow {
+            lipSampleSession?.end()
+            lipSampleSession = nil
+            lipSampleWindow = nil
+        } else if window === settingsWindow {
+            settingsWindow = nil
+        } else if window === reviewWindow {
+            reviewWindow = nil
+        } else if window === meetingWindow {
+            meetingWindow = nil
+        }
+        window.contentViewController = nil
+        window.contentView = nil
     }
 
     func showMeeting() {
@@ -229,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             )
             window.title = "Meeting Notes"
             window.isReleasedWhenClosed = false
+            window.delegate = self
             window.contentView = NSHostingView(rootView: MeetingView(meeting: controller.meeting))
             window.center()
             meetingWindow = window
