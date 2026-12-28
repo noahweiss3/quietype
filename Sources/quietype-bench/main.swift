@@ -1,3 +1,4 @@
+import Darwin.Mach
 import Foundation
 import QuietypeCore
 import QuietypeKit
@@ -22,6 +23,9 @@ let usage = """
       --pipelined           Simulate real-time background streaming cleanup (splitting multi-sentence
                             inputs into earlier segments + final tail) and compare post-release
                             latency and output parity against one-shot processing.
+      --lifecycle           Benchmark Hot / Warm Standby / Deep Idle footprints (with Parakeet loaded)
+                            and measure Warm->Hot and Deep->Hot reload latency + output parity.
+      --hold-stage <stage>  With --lifecycle, pause 15s at deep, warm, or hot for external footprint/vmmap.
       --expect <file.json>  Check results against expectations, keyed by input id (an --audio path as
                             given, text0, text1, … for --text, or a case id):
                               {"<id>": {"transcript": [...], "output": [...], "output_not": [...],
@@ -49,6 +53,8 @@ struct Options {
     var expectPath: String?
     var compare = false
     var pipelined = false
+    var lifecycle = false
+    var holdStage: String?
     var speech = ParakeetTranscriber.Variant.ultra
     var mode = CleanupMode.smart
 }
@@ -83,6 +89,8 @@ func parse() -> Options {
         case "--expect": options.expectPath = value(of: arg)
         case "--compare": options.compare = true
         case "--pipelined": options.pipelined = true
+        case "--lifecycle": options.lifecycle = true
+        case "--hold-stage": options.holdStage = value(of: arg)
         case "--speech":
             let name = value(of: arg)
             guard let speech = ParakeetTranscriber.Variant(rawValue: name) else {
@@ -97,10 +105,11 @@ func parse() -> Options {
             fail("unknown argument \(arg)")
         }
     }
-    guard !options.audio.isEmpty || !options.texts.isEmpty || options.casesPath != nil else {
-        fail("nothing to run: pass --audio, --text or --cases")
+    guard options.lifecycle || !options.audio.isEmpty || !options.texts.isEmpty || options.casesPath != nil else {
+        fail("nothing to run: pass --audio, --text, --cases or --lifecycle")
     }
     if options.compare, options.modelPath == nil { fail("--compare needs --model") }
+    if options.lifecycle, options.modelPath == nil { fail("--lifecycle needs --model") }
     return options
 }
 
@@ -325,6 +334,176 @@ func splitIntoSimulatedSegments(_ text: String) -> [String] {
 
 func ms(_ seconds: Double) -> String { String(format: "%.0f ms", seconds * 1000) }
 
+func mb(_ bytes: UInt64) -> String { String(format: "%.1f MB", Double(bytes) / (1024 * 1024)) }
+
+func currentPhysFootprint() -> UInt64 {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+    let kr = withUnsafeMutablePointer(to: &info) { ptr in
+        ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+        }
+    }
+    return kr == KERN_SUCCESS ? info.phys_footprint : 0
+}
+
+func physFootprint(pid: Int32) -> UInt64 {
+    if pid == ProcessInfo.processInfo.processIdentifier {
+        return currentPhysFootprint()
+    }
+    var info = rusage_info_v6()
+    let kr = withUnsafeMutablePointer(to: &info) { ptr in
+        ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rusagePtr in
+            proc_pid_rusage(pid, RUSAGE_INFO_V6, rusagePtr)
+        }
+    }
+    return kr == 0 ? info.ri_phys_footprint : 0
+}
+
+func formatFootprint(workerPID: Int32?) -> String {
+    let mainFP = currentPhysFootprint()
+    if let workerPID {
+        let workerFP = physFootprint(pid: workerPID)
+        return "\(mb(mainFP + workerFP)) (main \(mb(mainFP)) + worker \(mb(workerFP)), worker pid=\(workerPID))"
+    }
+    return "\(mb(mainFP))"
+}
+
+func runLifecycleBenchmark(_ options: Options) async -> Int32 {
+    guard let rawPath = options.modelPath else { return 2 }
+    let modelURL = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath)
+    let pid = ProcessInfo.processInfo.processIdentifier
+    let workerURL = LlamaCleanupRuntime.workerExecutableURL()
+    log("lifecycle benchmark pid=\(pid) (mode=\(workerURL != nil ? "worker" : "in-process"))")
+    log("  [0] startup:                     phys_footprint = \(mb(currentPhysFootprint()))")
+
+    var failures = 0
+    func check(_ ok: Bool, _ message: @autoclosure () -> String) {
+        if !ok {
+            failures += 1
+            log("  FAIL: \(message())")
+        }
+    }
+
+    do {
+        let transcriber = ParakeetTranscriber()
+        let asrStart = Date()
+        try await transcriber.load(options.speech)
+        log(
+            "  [1] parakeet(\(options.speech.rawValue)) loaded in \(ms(Date().timeIntervalSince(asrStart))): "
+                + "phys_footprint = \(mb(currentPhysFootprint()))"
+        )
+
+        await transcriber.releaseTemporaryCaches()
+        _ = malloc_zone_pressure_relief(nil, 0)
+        try? await Task.sleep(for: .milliseconds(250))
+        let deepIdleBefore = currentPhysFootprint()
+        log("  [2] deep idle (after ASR reset): phys_footprint = \(mb(deepIdleBefore))")
+
+        if options.holdStage == "initial" {
+            log("  HOLDING at initial deep idle for 15s (pid=\(pid))...")
+            try? await Task.sleep(for: .seconds(15))
+        }
+
+        // Clean smart-mode dictation from Deep Idle should not load the LLM.
+        let cleanContext = DictationContext(mode: .smart, appendTrailingSpace: false)
+        let cleanText = "The weather is sunny and warm today."
+        let cleanNeedsLLM = DictationProcessor.needsLLM(cleanText, context: cleanContext)
+        check(!cleanNeedsLLM, "clean dictation unexpectedly needed LLM")
+        let cleanResult = await DictationProcessor(cleaner: nil).process(cleanText, context: cleanContext)
+        check(cleanResult.path == .rules, "clean dictation took path \(cleanResult.path)")
+        log("  [3] after clean smart dictation: phys_footprint = \(mb(currentPhysFootprint())) (no LLM load)")
+
+        // Deep Idle -> Hot (1st load)
+        let load1Start = Date()
+        var cleaner: (any CleanupEngine)? = try await LlamaCleanupRuntime.load(options.model, path: modelURL)
+        let load1Seconds = Date().timeIntervalSince(load1Start)
+        let lm1 = cleaner!.loadMetrics
+        let workerPID1 = (cleaner as? LlamaWorkerClient)?.workerPID
+        log(
+            "  [4] deep -> hot #1 in \(ms(load1Seconds)) "
+                + "(model \(ms(lm1.modelLoadSeconds)), ctx \(ms(lm1.contextInitSeconds)), "
+                + "prefix \(ms(lm1.prefixRestoreSeconds)) [\(lm1.prefixCacheHit ? "cache" : "prefill")], "
+                + "cal \(ms(lm1.calibrationSeconds)) [\(lm1.calibrationCacheHit ? "cache" : "sweep")]): "
+                + "phys_footprint = \(formatFootprint(workerPID: workerPID1))"
+        )
+
+        let cueInput = "Let's meet at 2, no wait, 3 PM tomorrow."
+        let hotOutput = try await cleaner!.clean(cueInput, style: .standard, vocabulary: [], removeFillers: true)
+        log(
+            "  [5] hot cleanup output:          \"\(hotOutput)\" | phys_footprint = \(formatFootprint(workerPID: workerPID1))"
+        )
+
+        if options.holdStage == "hot" {
+            log("  HOLDING at hot for 15s (pid=\(pid), worker=\(workerPID1 ?? 0))...")
+            try? await Task.sleep(for: .seconds(15))
+        }
+
+        // Hot -> Warm Standby
+        await cleaner!.evictContext()
+        try? await Task.sleep(for: .milliseconds(250))
+        log("  [6] warm standby (ctx evicted):  phys_footprint = \(formatFootprint(workerPID: workerPID1))")
+        check(cleaner!.residency == .warmStandby, "expected warmStandby residency")
+
+        if options.holdStage == "warm" {
+            log("  HOLDING at warm standby for 15s (pid=\(pid), worker=\(workerPID1 ?? 0))...")
+            try? await Task.sleep(for: .seconds(15))
+        }
+
+        // Warm Standby -> Hot
+        let restoreSeconds = try await cleaner!.restoreContext()
+        let restoredOutput = try await cleaner!.clean(cueInput, style: .standard, vocabulary: [], removeFillers: true)
+        check(restoredOutput == hotOutput, "warm->hot output mismatch: \(restoredOutput) vs \(hotOutput)")
+        log(
+            "  [7] warm -> hot in \(ms(restoreSeconds)): "
+                + "output \(restoredOutput == hotOutput ? "identical" : "DIFFERENT") | "
+                + "phys_footprint = \(formatFootprint(workerPID: workerPID1))"
+        )
+
+        // Hot -> Deep Idle
+        await cleaner!.shutdown()
+        cleaner = nil
+        await transcriber.releaseTemporaryCaches()
+        try? await Task.sleep(for: .milliseconds(300))
+        let relieved = malloc_zone_pressure_relief(nil, 0)
+        try? await Task.sleep(for: .milliseconds(100))
+        let deepIdleAfter = currentPhysFootprint()
+        log("  [8] deep idle (LLM unloaded, relieved \(mb(UInt64(relieved)))): phys_footprint = \(mb(deepIdleAfter))")
+
+        // Verify Parakeet is still hot on ANE with zero ASR cold-start delay after Deep Idle reset.
+        let asrCheckStart = Date()
+        _ = try await transcriber.transcribe([Float](repeating: 0, count: 16_000))
+        log("  [8b] post-deep-idle ASR transcribe (1s audio) in \(ms(Date().timeIntervalSince(asrCheckStart)))")
+
+        if options.holdStage == "deep" {
+            log("  HOLDING at deep idle for 15s (pid=\(pid))...")
+            try? await Task.sleep(for: .seconds(15))
+        }
+
+        // Deep Idle -> Hot (2nd load, warm OS page cache)
+        let load2Start = Date()
+        let cleaner2 = try await LlamaCleanupRuntime.load(options.model, path: modelURL)
+        let load2Seconds = Date().timeIntervalSince(load2Start)
+        let lm2 = cleaner2.loadMetrics
+        let workerPID2 = (cleaner2 as? LlamaWorkerClient)?.workerPID
+        let reloadedOutput = try await cleaner2.clean(cueInput, style: .standard, vocabulary: [], removeFillers: true)
+        check(reloadedOutput == hotOutput, "deep->hot output mismatch: \(reloadedOutput) vs \(hotOutput)")
+        log(
+            "  [9] deep -> hot #2 in \(ms(load2Seconds)) "
+                + "(model \(ms(lm2.modelLoadSeconds)), ctx \(ms(lm2.contextInitSeconds)), "
+                + "prefix \(ms(lm2.prefixRestoreSeconds)) [\(lm2.prefixCacheHit ? "cache" : "prefill")], "
+                + "cal \(ms(lm2.calibrationSeconds)) [\(lm2.calibrationCacheHit ? "cache" : "sweep")]): "
+                + "output \(reloadedOutput == hotOutput ? "identical" : "DIFFERENT") | "
+                + "phys_footprint = \(formatFootprint(workerPID: workerPID2))"
+        )
+        await cleaner2.shutdown()
+    } catch {
+        log("error: \(error)")
+        failures += 1
+    }
+    return failures == 0 ? 0 : 1
+}
+
 func log(_ text: String) {
     print(text)
     fflush(stdout)
@@ -347,6 +526,9 @@ func formatStats(_ stats: LlamaCleaner.Stats) -> String {
 @MainActor
 func runBenchmark() async -> Int32 {
     let options = parse()
+    if options.lifecycle {
+        return await runLifecycleBenchmark(options)
+    }
     var failures = 0
 
     func check(_ ok: Bool, _ message: @autoclosure () -> String) {
@@ -369,7 +551,14 @@ func runBenchmark() async -> Int32 {
             let started = Date()
             let model = try await LlamaCleaner.load(
                 options.model, path: URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
-            log("cleanup model loaded in \(ms(Date().timeIntervalSince(started)))")
+            let lm = model.loadMetrics
+            log(
+                "cleanup model loaded in \(ms(Date().timeIntervalSince(started))) "
+                    + "(prefix=\(lm.prefixTokenCount)/\(lm.contextLength) tok, "
+                    + "model \(ms(lm.modelLoadSeconds)), ctx \(ms(lm.contextInitSeconds)), "
+                    + "prefix \(ms(lm.prefixRestoreSeconds)) [\(lm.prefixCacheHit ? "cache" : "prefill")], "
+                    + "cal \(ms(lm.calibrationSeconds)) [\(lm.calibrationCacheHit ? "cache" : "sweep")])"
+            )
             let speculation =
                 model.speculationPaysOff
                 ? "on (maxDraft=\(model.calibratedMaxDraft), est \(String(format: "%.2f", model.expectedSpeculativeSpeedup))x)"
